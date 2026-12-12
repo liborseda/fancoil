@@ -126,6 +126,23 @@ class ParcelCoil:
         self.energy_out = 0.0  # water energy carried out [J]
         self.energy_to_air = 0.0  # heat delivered to the air [J]
 
+    def reset_steady(self, m_w: float, V_a: float, T_wi: float, T_ai: float) -> None:
+        """Start from the exact steady state for constant inputs (at phase 0).
+
+        With the steady-state correction this is a fixed point of the model;
+        without it the model settles to its own, slightly different, steady state.
+        With no water flow the steady state is the whole coil at the air temperature.
+        """
+        self.reset(T_ai)
+        p = self.params
+        m_w = max(float(m_w), 0.0)
+        if m_w > 0:
+            k, r, q_coef = self._ss_coefficients(m_w, p.UA_wb(m_w), p.UA_ba(V_a))
+            cw, ca = self._ss_vectors(0.0, k, r, q_coef, 0.0)
+            self.z = cw * float(T_wi) + ca * float(T_ai)
+        self.z[self.iwi] = float(T_wi)
+        self.z[self.ia] = float(T_ai)
+
     @property
     def parcel_mass(self) -> float:
         return self.params.m_water / self.N
@@ -225,6 +242,14 @@ class ParcelCoil:
         cw[self.iF], ca[self.iF] = np.exp(k) * elapsed, (1.0 - np.exp(k)) * elapsed
         return cw, ca
 
+    def _ss_coefficients(self, m_w, ua_wb, ua_ba):
+        cp = self.params.cp_water
+        k = -series_ua(ua_wb, ua_ba) / (m_w * cp)
+        total = ua_wb + ua_ba
+        r = ua_wb / total if total > 0 else 1.0
+        q_coef = m_w * cp * (1.0 - np.exp(k))
+        return k, r, q_coef
+
     def _propagator(self, dt, p0, p1, m_w, ua_wb, ua_ba):
         full = p0 == 0.0 and p1 == 1.0
         key = (dt, m_w, ua_wb, ua_ba) if full else None
@@ -237,12 +262,7 @@ class ParcelCoil:
         phi = expm(omega)
         dw = da = None
         if self.ss_correction and m_w > 0:
-            cp = self.params.cp_water
-            ua = series_ua(ua_wb, ua_ba)
-            k = -ua / (m_w * cp)
-            total = ua_wb + ua_ba
-            r = ua_wb / total if total > 0 else 1.0
-            q_coef = m_w * cp * (1.0 - np.exp(k))
+            k, r, q_coef = self._ss_coefficients(m_w, ua_wb, ua_ba)
             cw0, ca0 = self._ss_vectors(p0, k, r, q_coef, 0.0)
             cw1, ca1 = self._ss_vectors(p1, k, r, q_coef, dt)
             dw, da = cw1 - phi @ cw0, ca1 - phi @ ca0

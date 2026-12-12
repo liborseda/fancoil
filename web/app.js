@@ -3,7 +3,6 @@
 const PYODIDE_VERSION = "314.0.8";
 const PYODIDE_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 
-const HEAD = 11; // [time, Q, T_wo, T_ao, phase, Q_ss, T_wo_ss, T_ao_ss, UA_wb, UA_ba, T_outlet]
 const MAX_HISTORY_S = 1300;
 const SPEEDS = [1, 2, 5, 20, 60];
 const WINDOW_FOR_SPEED = { 1: 120, 2: 180, 5: 300, 20: 600, 60: 1200 };
@@ -18,15 +17,21 @@ const fmt = {
 };
 
 // ------------------------------------------------------------------ state
+const FAN_SPEEDS = [["Off", 0], ["Low", 250], ["Med", 350], ["High", 450]];
+const CMP_SIZES = { parcels: [2, 4, 8, 12, 20, 40], fvm: [4, 10, 20, 50, 100, 200] };
+
 const state = {
   m: 100, V: 450, Twi: 60, Tai: 22,
   speed: 2, N: 20, ss: true, running: true,
+  onRelease: true,
   preset: null, // {def, t0, base}
+  ghost: { kind: "none", n: 4, ss: true },
 };
 let sim = null; // Python Sim proxy
-let params = null; // {m_water, C_body, cp, cv, N, M}
-let latest = null; // last unpacked step
-const history = []; // {t, Q, Two, Tao, Twi, Tai, m, V, Qss}
+let meta = null; // {m_water, cv_air, cp_water}
+let latest = null; // last step: {t, Q, Two, Tao, phase, N, M, Tout, Tw, Tb, Qss, Twoss, Taoss, NTU, r, ghost}
+const history = []; // {t, Q, Two, Tao, Twi, Tai, m, V, Qss, gQ, gTwo, gTao}
+const pending = {}; // slider values waiting for release
 
 // ------------------------------------------------------------------ colour
 function cssVar(name) {
@@ -315,20 +320,51 @@ function drawScale() {
   }
 }
 
+
 // ------------------------------------------------------------------ charts
+const FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif";
 function niceStep(range, target) {
   const raw = range / target;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const n = raw / mag;
   return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
 }
+function niceDomain(lo, hi, minSpan, zero) {
+  if (zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+  if (hi - lo < minSpan) {
+    const c = (hi + lo) / 2;
+    lo = c - minSpan / 2; hi = c + minSpan / 2;
+    if (zero && lo > 0) { hi -= lo; lo = 0; }
+  }
+  const step = niceStep(hi - lo, 4);
+  return { lo: Math.floor(lo / step) * step, hi: Math.ceil(hi / step) * step, step };
+}
+const ghostOn = () => state.ghost.kind !== "none";
+// line styles: main series solid 2px, context 1px, reference dashed grey, comparison dotted
+function lineStyle(ctx, kind, color) {
+  ctx.strokeStyle = color;
+  ctx.lineJoin = "round";
+  if (kind === "ref") { ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]); ctx.lineCap = "butt"; }
+  else if (kind === "ghost") { ctx.lineWidth = 2.2; ctx.setLineDash([0.5, 4.5]); ctx.lineCap = "round"; }
+  else if (kind === "thin") { ctx.lineWidth = 1; ctx.setLineDash([]); ctx.lineCap = "round"; }
+  else { ctx.lineWidth = 2; ctx.setLineDash([]); ctx.lineCap = "round"; }
+}
+function legendKey(cls, color) {
+  const key = document.createElement("i");
+  if (cls) key.className = cls;
+  key.style.borderTopColor = color;
+  return key;
+}
 
-class LineChart {
-  constructor(canvas, tip, legend, opts) {
+// shared hover / keyboard behaviour: a vertical crosshair that follows the pointer
+class HoverChart {
+  constructor(canvas, tip, legend) {
     this.canvas = canvas;
     this.tip = tip;
-    this.opts = opts;
+    this.legend = legend;
     this.hoverX = null;
+    this.plot = null;
     canvas.tabIndex = 0;
     canvas.addEventListener("pointermove", (e) => { this.hoverX = e.offsetX; });
     canvas.addEventListener("pointerleave", () => { this.hoverX = null; this.tip.hidden = true; });
@@ -341,31 +377,116 @@ class LineChart {
       else return;
       e.preventDefault();
     });
-    legend.replaceChildren();
-    for (const s of opts.series.concat(opts.ref ? [opts.ref] : [])) {
-      const span = document.createElement("span");
-      const key = document.createElement("i");
-      if (s.thin) key.className = "thin";
-      if (s.dash) key.className = "dash";
-      key.dataset.color = s.color;
-      span.append(key, document.createTextNode(s.label));
-      legend.appendChild(span);
-    }
-    this.legend = legend;
   }
-
-  colorOf(s) { return s.color === "ref" ? theme.text2 : theme[s.color]; }
-
-  draw(hist, tEnd, windowS) {
+  setLegend(entries) {
+    const sig = entries.map((e) => e.label + e.cls + e.color).join("|");
+    if (this.legendSig === sig) return;
+    this.legendSig = sig;
+    this.legend.replaceChildren();
+    for (const e of entries) {
+      const span = document.createElement("span");
+      span.append(legendKey(e.cls, e.color), document.createTextNode(e.label));
+      this.legend.appendChild(span);
+    }
+  }
+  frame() {
     const { ctx, w, h } = fitCanvas(this.canvas);
     ctx.clearRect(0, 0, w, h);
-    for (const key of this.legend.querySelectorAll("i")) key.style.borderTopColor = this.colorOf({ color: key.dataset.color });
-    const o = this.opts;
     const x0 = 54, x1 = w - 122, y0 = 10, y1 = h - 26;
-    this.plot = { x0, x1, y0, y1 };
+    this.plot = { x0, x1, y0, y1, w, h };
+    return ctx;
+  }
+  grid(ctx, dom, Y, tick) {
+    const { x0, x1 } = this.plot;
+    ctx.font = `12px ${FONT}`;
+    ctx.fillStyle = theme.text2;
+    ctx.strokeStyle = theme.grid;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let v = dom.lo; v <= dom.hi + dom.step * 1e-6; v += dom.step) {
+      const y = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+      ctx.fillText(tick(v), x0 - 8, y);
+    }
+  }
+  baseline(ctx, y) {
+    ctx.strokeStyle = theme.axis;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(this.plot.x0, Math.round(y) + 0.5); ctx.lineTo(this.plot.x1, Math.round(y) + 0.5); ctx.stroke();
+  }
+  endLabels(ctx, labels) {
+    const { x1, y0, y1 } = this.plot;
+    const placed = [];
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    for (const l of labels) {
+      if (!Number.isFinite(l.y) || placed.some((p) => Math.abs(p - l.y) < 14)) continue;
+      placed.push(l.y);
+      ctx.font = `${l.strong ? "600 " : ""}12px ${FONT}`;
+      ctx.fillStyle = l.strong ? theme.text : theme.text2;
+      ctx.fillText(l.text, x1 + 10, Math.max(y0 + 4, Math.min(y1 - 4, l.y)));
+    }
+  }
+  crosshair(ctx, x, dots) {
+    const { y0, y1 } = this.plot;
+    ctx.strokeStyle = theme.axis;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, y0); ctx.lineTo(Math.round(x) + 0.5, y1); ctx.stroke();
+    for (const [y, color] of dots) {
+      if (!Number.isFinite(y)) continue;
+      ctx.beginPath(); ctx.arc(x, y, 4, 0, 2 * Math.PI);
+      ctx.fillStyle = color; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = theme.surface; ctx.stroke();
+    }
+  }
+  showTip(title, rows, x) {
+    const tip = this.tip;
+    tip.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "tt-time";
+    head.textContent = title;
+    tip.appendChild(head);
+    for (const r of rows) {
+      const row = document.createElement("div");
+      row.className = "tt-row";
+      const b = document.createElement("b");
+      b.textContent = r.value;
+      const name = document.createElement("span");
+      name.textContent = r.label;
+      row.append(legendKey(r.cls, r.color), b, name);
+      tip.appendChild(row);
+    }
+    tip.hidden = false;
+    const tw = tip.offsetWidth;
+    tip.style.left = `${x + 14 + tw > this.plot.w ? x - 14 - tw : x + 14}px`;
+  }
+}
+
+// value over time; each series may carry a comparison-model key drawn dotted
+class TimeChart extends HoverChart {
+  constructor(canvas, tip, legend, opts) {
+    super(canvas, tip, legend);
+    this.opts = opts;
+  }
+  colorOf(s) { return theme[s.color]; }
+  legendEntries() {
+    const o = this.opts;
+    const e = o.series.map((s) => ({ label: s.label, cls: s.thin ? "thin" : "", color: this.colorOf(s) }));
+    if (o.ref) e.push({ label: o.ref.label, cls: "dash", color: theme.text2 });
+    if (ghostOn() && o.series.some((s) => s.ghost)) e.push({ label: "comparison model", cls: "dot", color: theme.text2 });
+    return e;
+  }
+  draw(hist, tEnd, windowS) {
+    this.setLegend(this.legendEntries());
+    const ctx = this.frame();
+    const { x0, x1, y0, y1 } = this.plot;
+    const o = this.opts;
     const tStart = Math.max(0, tEnd - windowS);
-    const tSpan = Math.max(1e-6, tEnd - tStart) > 1 ? tEnd - tStart : windowS;
-    // visible samples, decimated to about two per pixel
+    const tSpan = tEnd - tStart > 1 ? tEnd - tStart : windowS;
     let first = hist.findIndex((d) => d.t >= tStart);
     if (first < 0) first = hist.length;
     const vis = hist.slice(Math.max(0, first - 1));
@@ -373,157 +494,179 @@ class LineChart {
     const pts = [];
     for (let k = 0; k < vis.length; k += stride) pts.push(vis[k]);
     if (vis.length && pts[pts.length - 1] !== vis[vis.length - 1]) pts.push(vis[vis.length - 1]);
-
+    const showGhost = ghostOn();
+    const keys = o.series.flatMap((s) => (showGhost && s.ghost ? [s.key, s.ghost] : [s.key]));
     let lo = Infinity, hi = -Infinity;
-    for (const d of pts) for (const s of o.series) { const v = d[s.key]; if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
-    const refVal = o.ref && hist.length ? hist[hist.length - 1][o.ref.key] : NaN;
+    for (const d of pts) for (const k of keys) { const v = d[k]; if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
+    const last = hist[hist.length - 1];
+    const refVal = o.ref && last ? last[o.ref.key] : NaN;
     if (Number.isFinite(refVal)) { lo = Math.min(lo, refVal); hi = Math.max(hi, refVal); }
-    if (o.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
-    if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
-    if (hi - lo < o.minSpan) { const c = (hi + lo) / 2; lo = c - o.minSpan / 2; hi = c + o.minSpan / 2; if (o.zero && lo > 0) { hi -= lo; lo = 0; } }
-    const step = niceStep(hi - lo, 4);
-    lo = Math.floor(lo / step) * step;
-    hi = Math.ceil(hi / step) * step;
+    const dom = niceDomain(lo, hi, o.minSpan, o.zero);
     const X = (t) => x0 + ((t - tStart) / tSpan) * (x1 - x0);
-    const Y = (v) => y1 - ((v - lo) / (hi - lo)) * (y1 - y0);
+    const Y = (v) => y1 - ((v - dom.lo) / (dom.hi - dom.lo)) * (y1 - y0);
 
-    // grid + ticks
-    ctx.font = "12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-    ctx.fillStyle = theme.text2;
-    ctx.strokeStyle = theme.grid;
-    ctx.lineWidth = 1;
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    for (let v = lo; v <= hi + step * 1e-6; v += step) {
-      const y = Math.round(Y(v)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
-      ctx.fillText(o.tick(v), x0 - 8, y);
-    }
-    if (o.zero && lo < 0 && hi > 0) {
-      ctx.strokeStyle = theme.axis;
-      const y = Math.round(Y(0)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
-    }
+    this.grid(ctx, dom, Y, o.tick);
+    if (o.zero && dom.lo < 0 && dom.hi > 0) this.baseline(ctx, Y(0));
     const tStep = niceStep(tSpan, Math.max(2, Math.floor((x1 - x0) / 70)));
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (let t = Math.ceil(tStart / tStep) * tStep; t <= tStart + tSpan + 1e-6; t += tStep) {
-      const x = X(t);
-      ctx.fillText(`${Math.round(t)} s`, x, y1 + 8);
-    }
-    ctx.strokeStyle = theme.axis;
-    ctx.beginPath(); ctx.moveTo(x0, Math.round(y1) + 0.5); ctx.lineTo(x1, Math.round(y1) + 0.5); ctx.stroke();
+    ctx.fillStyle = theme.text2;
+    for (let t = Math.ceil(tStart / tStep) * tStep; t <= tStart + tSpan + 1e-6; t += tStep) ctx.fillText(`${Math.round(t)} s`, X(t), y1 + 8);
+    this.baseline(ctx, y1);
 
     ctx.save();
     ctx.beginPath(); ctx.rect(x0, y0 - 4, x1 - x0 + 2, y1 - y0 + 8); ctx.clip();
-    // reference line (steady state), over the grid, under the data
     if (Number.isFinite(refVal)) {
-      ctx.strokeStyle = theme.text2;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([6, 4]);
+      lineStyle(ctx, "ref", theme.text2);
       ctx.beginPath(); ctx.moveTo(x0, Y(refVal)); ctx.lineTo(x1, Y(refVal)); ctx.stroke();
-      ctx.setLineDash([]);
     }
-    // series, context lines first
-    const order = [...o.series].sort((a, b) => (b.thin ? 1 : 0) - (a.thin ? 1 : 0));
-    for (const s of order) {
-      ctx.strokeStyle = this.colorOf(s);
-      ctx.lineWidth = s.thin ? 1 : 2;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
+    const path = (key) => {
       ctx.beginPath();
       let pen = false;
       for (const d of pts) {
-        const v = d[s.key];
+        const v = d[key];
         if (!Number.isFinite(v)) { pen = false; continue; }
-        const x = X(d.t), y = Y(v);
-        if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; }
+        if (pen) ctx.lineTo(X(d.t), Y(v)); else { ctx.moveTo(X(d.t), Y(v)); pen = true; }
       }
       ctx.stroke();
-    }
+    };
+    for (const s of o.series.filter((s) => s.thin)) { lineStyle(ctx, "thin", this.colorOf(s)); path(s.key); }
+    if (showGhost) for (const s of o.series.filter((s) => s.ghost)) { lineStyle(ctx, "ghost", this.colorOf(s)); path(s.ghost); }
+    for (const s of o.series.filter((s) => !s.thin)) { lineStyle(ctx, "main", this.colorOf(s)); path(s.key); }
+    ctx.setLineDash([]);
     ctx.restore();
 
-    // end labels (value + name), skipped when they would collide
-    const last = hist[hist.length - 1];
     if (last) {
-      const labels = [];
-      for (const s of o.series) if (Number.isFinite(last[s.key])) labels.push({ y: Y(last[s.key]), text: `${o.value(last[s.key])} ${s.short}`, strong: !s.thin });
+      const labels = o.series.map((s) => ({ y: Y(last[s.key]), text: `${o.value(last[s.key])} ${s.short}`.trim(), strong: !s.thin }));
       if (Number.isFinite(refVal)) labels.push({ y: Y(refVal), text: `${o.value(refVal)} ${o.ref.short}`, strong: false });
-      const placed = [];
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      for (const l of labels) {
-        if (placed.some((p) => Math.abs(p - l.y) < 14)) continue;
-        placed.push(l.y);
-        ctx.font = `${l.strong ? "600 " : ""}12px system-ui, -apple-system, 'Segoe UI', sans-serif`;
-        ctx.fillStyle = l.strong ? theme.text : theme.text2;
-        ctx.fillText(l.text, x1 + 10, Math.max(y0 + 4, Math.min(y1 - 4, l.y)));
-      }
+      this.endLabels(ctx, labels);
     }
 
-    // hover crosshair + tooltip
     if (this.hoverX !== null && this.hoverX >= x0 && this.hoverX <= x1 && vis.length) {
       const t = tStart + ((this.hoverX - x0) / (x1 - x0)) * tSpan;
       let best = vis[0];
       for (const d of vis) if (Math.abs(d.t - t) < Math.abs(best.t - t)) best = d;
-      const x = Math.round(X(best.t)) + 0.5;
-      ctx.strokeStyle = theme.axis;
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
-      for (const s of o.series) {
-        const v = best[s.key];
-        if (!Number.isFinite(v)) continue;
-        ctx.beginPath(); ctx.arc(x, Y(v), 4, 0, 2 * Math.PI);
-        ctx.fillStyle = this.colorOf(s); ctx.fill();
-        ctx.lineWidth = 2; ctx.strokeStyle = theme.surface; ctx.stroke();
-      }
-      this.showTip(best, x, w);
+      const x = X(best.t);
+      this.crosshair(ctx, x, o.series.map((s) => [Y(best[s.key]), this.colorOf(s)]));
+      const rows = o.series.map((s) => ({ value: o.value(best[s.key]), label: s.label, cls: s.thin ? "thin" : "", color: this.colorOf(s) }));
+      if (o.ref) rows.push({ value: o.value(best[o.ref.key]), label: o.ref.label, cls: "dash", color: theme.text2 });
+      if (showGhost) for (const s of o.series.filter((s) => s.ghost)) rows.push({ value: o.value(best[s.ghost]), label: `comparison, ${s.label}`, cls: "dot", color: this.colorOf(s) });
+      this.showTip(`t = ${best.t.toFixed(1)} s`, rows, x);
     } else this.tip.hidden = true;
-  }
-
-  showTip(d, x, w) {
-    const o = this.opts;
-    const tip = this.tip;
-    tip.replaceChildren();
-    const head = document.createElement("div");
-    head.className = "tt-time";
-    head.textContent = `t = ${d.t.toFixed(1)} s`;
-    tip.appendChild(head);
-    const rows = o.series.map((s) => [s, d[s.key]]);
-    if (o.ref) rows.push([o.ref, d[o.ref.key]]);
-    for (const [s, v] of rows) {
-      const row = document.createElement("div");
-      row.className = "tt-row";
-      const key = document.createElement("i");
-      if (s.thin) key.className = "thin";
-      if (s.dash) key.className = "dash";
-      key.style.borderTopColor = this.colorOf(s);
-      const b = document.createElement("b");
-      b.textContent = o.value(v);
-      const name = document.createElement("span");
-      name.textContent = s.label;
-      row.append(key, b, name);
-      tip.appendChild(row);
-    }
-    tip.hidden = false;
-    const tw = tip.offsetWidth;
-    tip.style.left = `${x + 14 + tw > w ? x - 14 - tw : x + 14}px`;
   }
 }
 
-let chartQ, chartT;
+// temperature against position along the tube (0 = inlet, 1 = outlet)
+class ProfileChart extends HoverChart {
+  legendEntries() {
+    const e = [
+      { label: "water parcels", cls: "", color: theme.s1 },
+      { label: "tube and fins", cls: "", color: theme.s2 },
+      { label: "steady state", cls: "dash", color: theme.text2 },
+    ];
+    if (ghostOn()) e.push({ label: "comparison model", cls: "dot", color: theme.text2 });
+    return e;
+  }
+  draw(d) {
+    this.setLegend(this.legendEntries());
+    const ctx = this.frame();
+    if (!d) return;
+    const { x0, x1, y0, y1 } = this.plot;
+    const N = d.N, p = d.phase;
+    const main = {
+      we: [0, ...Array.from({ length: N }, (_, i) => (i + p) / N), 1], wt: d.Tw,
+      be: Array.from({ length: d.M + 1 }, (_, j) => j / d.M), bt: d.Tb,
+    };
+    const g = ghostOn() && d.ghost ? d.ghost : null;
+    const ssW = (x) => (d.NTU < 0 ? state.Tai : state.Tai + (state.Twi - state.Tai) * Math.exp(-d.NTU * x));
+    const ssB = (x) => state.Tai + d.r * (ssW(x) - state.Tai);
+    const values = [...main.wt, ...main.bt, state.Tai, ssW(0), ssW(1), ssB(0), ssB(1), ...(g ? [...g.wt, ...g.bt] : [])];
+    const dom = niceDomain(Math.min(...values.filter(Number.isFinite)), Math.max(...values.filter(Number.isFinite)), 4, false);
+    const X = (u) => x0 + u * (x1 - x0);
+    const Y = (v) => y1 - ((v - dom.lo) / (dom.hi - dom.lo)) * (y1 - y0);
+
+    this.grid(ctx, dom, Y, (v) => `${v.toFixed(0)}`);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = theme.text2;
+    for (const [u, txt] of [[0, "inlet"], [0.25, "25 %"], [0.5, "50 %"], [0.75, "75 %"], [1, "outlet"]]) ctx.fillText(txt, X(u), y1 + 8);
+    this.baseline(ctx, y1);
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0 - 2, y0 - 4, x1 - x0 + 4, y1 - y0 + 8); ctx.clip();
+    // air inlet reference
+    lineStyle(ctx, "thin", theme.context);
+    ctx.beginPath(); ctx.moveTo(x0, Y(state.Tai)); ctx.lineTo(x1, Y(state.Tai)); ctx.stroke();
+    // exact steady-state profiles
+    lineStyle(ctx, "ref", theme.text2);
+    for (const f of [ssW, ssB]) {
+      ctx.beginPath();
+      for (let k = 0; k <= 80; k++) { const u = k / 80; if (k) ctx.lineTo(X(u), Y(f(u))); else ctx.moveTo(X(u), Y(f(u))); }
+      ctx.stroke();
+    }
+    const steps = (edges, temps) => {
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < temps.length; i++) {
+        if (!Number.isFinite(temps[i])) continue;
+        const xa = X(edges[i]), xb = X(edges[i + 1]), y = Y(temps[i]);
+        if (started) ctx.lineTo(xa, y); else { ctx.moveTo(xa, y); started = true; }
+        ctx.lineTo(xb, y);
+      }
+      ctx.stroke();
+    };
+    if (g) {
+      lineStyle(ctx, "ghost", theme.s2); steps(g.be, g.bt);
+      lineStyle(ctx, "ghost", theme.s1); steps(g.we, g.wt);
+    }
+    lineStyle(ctx, "main", theme.s2); steps(main.be, main.bt);
+    lineStyle(ctx, "main", theme.s1); steps(main.we, main.wt);
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    const lastW = main.wt[main.wt.length - 1], lastB = main.bt[main.bt.length - 1];
+    this.endLabels(ctx, [
+      { y: Y(lastW), text: `${fmt.C(lastW)} water`, strong: true },
+      { y: Y(lastB), text: `${fmt.C(lastB)} body`, strong: true },
+      { y: Y(ssW(1)), text: `${fmt.C(ssW(1))} steady`, strong: false },
+    ]);
+
+    if (this.hoverX !== null && this.hoverX >= x0 && this.hoverX <= x1) {
+      const u = (this.hoverX - x0) / (x1 - x0);
+      const at = (edges, temps) => {
+        for (let i = 0; i < temps.length; i++) if (u >= edges[i] && u <= edges[i + 1] && edges[i + 1] > edges[i]) return temps[i];
+        return NaN;
+      };
+      const w = at(main.we, main.wt), b = at(main.be, main.bt);
+      this.crosshair(ctx, this.hoverX, [[Y(w), theme.s1], [Y(b), theme.s2]]);
+      const rows = [
+        { value: fmt.C(w), label: "water parcel", cls: "", color: theme.s1 },
+        { value: fmt.C(b), label: "tube and fins", cls: "", color: theme.s2 },
+        { value: fmt.C(ssW(u)), label: "steady state, water", cls: "dash", color: theme.text2 },
+        { value: fmt.C(ssB(u)), label: "steady state, body", cls: "dash", color: theme.text2 },
+      ];
+      if (g) {
+        rows.push({ value: fmt.C(at(g.we, g.wt)), label: "comparison, water", cls: "dot", color: theme.s1 });
+        rows.push({ value: fmt.C(at(g.be, g.bt)), label: "comparison, body", cls: "dot", color: theme.s2 });
+      }
+      this.showTip(`${(u * 100).toFixed(0)} % along the tube`, rows, this.hoverX);
+    } else this.tip.hidden = true;
+  }
+}
+
+let chartQ, chartT, chartP;
 function makeCharts() {
-  chartQ = new LineChart($("chartQ"), $("tipQ"), $("legendQ"), {
-    series: [{ key: "Q", label: "heat output", short: "", color: "s1" }],
-    ref: { key: "Qss", label: "steady state for current inputs", short: "steady", color: "ref", dash: true },
+  chartQ = new TimeChart($("chartQ"), $("tipQ"), $("legendQ"), {
+    series: [{ key: "Q", label: "heat output", short: "", color: "s1", ghost: "gQ" }],
+    ref: { key: "Qss", label: "steady state for current inputs", short: "steady" },
     zero: true, minSpan: 200,
     tick: (v) => (Math.abs(v) >= 10000 ? `${(v / 1000).toFixed(0)}K` : v.toLocaleString("en-US")),
     value: (v) => fmt.W(v),
   });
-  chartT = new LineChart($("chartT"), $("tipT"), $("legendT"), {
+  chartT = new TimeChart($("chartT"), $("tipT"), $("legendT"), {
     series: [
-      { key: "Two", label: "water out", short: "water out", color: "s1" },
-      { key: "Tao", label: "air out", short: "air out", color: "s2" },
+      { key: "Two", label: "water out", short: "water out", color: "s1", ghost: "gTwo" },
+      { key: "Tao", label: "air out", short: "air out", color: "s2", ghost: "gTao" },
       { key: "Twi", label: "water in", short: "water in", color: "context", thin: true },
       { key: "Tai", label: "air in", short: "air in", color: "context", thin: true },
     ],
@@ -531,49 +674,43 @@ function makeCharts() {
     tick: (v) => `${v.toFixed(0)}`,
     value: (v) => fmt.C(v),
   });
+  chartP = new ProfileChart($("chartP"), $("tipP"), $("legendP"));
 }
 
 // ------------------------------------------------------------------ simulation bridge
-function unpack(arr) {
-  const N = params.N, M = params.M;
-  return {
-    t: arr[0], Q: arr[1], Two: arr[2], Tao: arr[3], phase: arr[4], Qss: arr[5], Two_ss: arr[6], Tao_ss: arr[7],
-    UAwb: arr[8], UAba: arr[9], Tout: arr[10],
-    Tw: arr.slice(HEAD, HEAD + N + 1), Tb: arr.slice(HEAD + N + 1, HEAD + N + 1 + M), N, M,
-  };
-}
 function callSim(method, ...args) {
   const res = sim[method](...args);
-  const arr = res.toJs();
+  const obj = res.toJs({ dict_converter: Object.fromEntries });
   res.destroy();
-  return arr;
-}
-function refreshInfo() {
-  const info = sim.info().toJs();
-  params = { m_water: info[0], C_body: info[1], cp: info[2], cv: info[3], N: info[4], M: info[5] };
+  return obj;
 }
 function stepSim(dt) {
-  latest = unpack(callSim("step", dt, state.m, state.V, state.Twi, state.Tai));
+  latest = callSim("step", dt, state.m, state.V, state.Twi, state.Tai);
   record(latest);
 }
 function snapshot() {
-  latest = unpack(callSim("snapshot", state.m, state.V, state.Twi, state.Tai));
+  latest = callSim("snapshot", state.m, state.V, state.Twi, state.Tai);
 }
 function record(d) {
   // keep rows about 0.1 s apart; the newest row is live and replaced until the gap is reached
-  const row = { t: d.t, Q: d.Q, Two: d.Two, Tao: d.Tao, Twi: state.Twi, Tai: state.Tai, m: state.m, V: state.V, Qss: d.Qss };
+  const g = d.ghost;
+  const row = {
+    t: d.t, Q: d.Q, Two: d.Two, Tao: d.Tao, Twi: state.Twi, Tai: state.Tai, m: state.m, V: state.V, Qss: d.Qss,
+    gQ: g ? g.Q : NaN, gTwo: g ? g.Two : NaN, gTao: g ? g.Tao : NaN,
+  };
   const n = history.length;
   if (n >= 2 && d.t - history[n - 2].t < 0.1) history[n - 1] = row;
   else history.push(row);
   while (history.length && history[0].t < d.t - MAX_HISTORY_S) history.shift();
 }
-function resetCoil(T0) {
-  sim.rebuild(state.N, state.ss, T0);
-  refreshInfo();
+function restart(fn) {
+  fn();
   history.length = 0;
   snapshot();
   record(latest);
 }
+const resetCoil = (T0) => restart(() => sim.rebuild(state.N, state.ss, T0));
+const resetSteady = () => restart(() => sim.reset_steady(state.m, state.V, state.Twi, state.Tai));
 
 // ------------------------------------------------------------------ presets
 const PRESETS = [
@@ -605,6 +742,7 @@ const PRESETS = [
 ];
 
 function startPreset(def) {
+  for (const k of Object.keys(pending)) delete pending[k];
   if (def.reset !== undefined) {
     state.Tai = def.at(0).Tai ?? state.Tai;
     resetCoil(def.reset);
@@ -628,18 +766,31 @@ function applyPreset() {
 }
 
 // ------------------------------------------------------------------ controls
-const sliders = {
-  m: { el: $("mw"), out: $("mwOut"), f: (v) => `${v} kg/h` },
-  V: { el: $("va"), out: $("vaOut"), f: (v) => `${v} m³/h` },
-  Twi: { el: $("twi"), out: $("twiOut"), f: (v) => `${(+v).toFixed(1)} °C` },
-  Tai: { el: $("tai"), out: $("taiOut"), f: (v) => `${(+v).toFixed(1)} °C` },
+const inputs = {
+  m: { range: $("mw"), num: $("mwNum"), digits: 0 },
+  V: { range: $("va"), num: $("vaNum"), digits: 0 },
+  Twi: { range: $("twi"), num: $("twiNum"), digits: 1 },
+  Tai: { range: $("tai"), num: $("taiNum"), digits: 1 },
 };
+function applyInput(k, v) {
+  const inp = inputs[k];
+  if (!Number.isFinite(v)) { syncControls(); return; }
+  v = Math.min(+inp.range.max, Math.max(+inp.range.min, v));
+  delete pending[k];
+  state[k] = v;
+  if (state.preset) state.preset = null;
+  if (!state.running && sim) snapshot();
+  syncControls();
+}
 function syncControls() {
-  for (const [k, s] of Object.entries(sliders)) {
-    const v = k === "m" || k === "V" ? Math.round(state[k]) : state[k];
-    if (document.activeElement !== s.el) s.el.value = v;
-    s.out.textContent = s.f(v);
+  for (const [k, inp] of Object.entries(inputs)) {
+    const isPending = pending[k] !== undefined;
+    const shown = isPending ? pending[k] : state[k];
+    if (!isPending) inp.range.value = state[k];
+    if (document.activeElement !== inp.num) inp.num.value = (+shown).toFixed(inp.digits);
+    inp.num.classList.toggle("pending", isPending);
   }
+  for (const b of $("fanSpeeds").children) b.setAttribute("aria-checked", Math.abs(state.V - +b.dataset.v) < 0.5 ? "true" : "false");
   $("pause").textContent = state.running ? "Pause" : "Resume";
   for (const b of $("presets").children) b.setAttribute("aria-pressed", state.preset && state.preset.def.id === b.dataset.id ? "true" : "false");
   const ps = $("presetStatus");
@@ -652,20 +803,79 @@ function syncControls() {
   if (state.V > 0 && (state.V < 250 || state.V > 450)) hints.push("Air flow is outside the fitted 250–450 m³/h; the heat-transfer extension applies.");
   if (state.Twi < state.Tai) hints.push("Cooling: dry coil only, condensation isn't modelled.");
   $("rangeHint").textContent = hints.join(" ");
+  if ($("nParcels").value !== String(state.N)) $("nParcels").value = String(state.N);
+  if ($("ssCorr").checked !== state.ss) $("ssCorr").checked = state.ss;
 }
 function setSpeed(v) {
   state.speed = v;
   for (const b of $("speed").children) b.setAttribute("aria-checked", +b.dataset.v === v ? "true" : "false");
 }
-function bindControls() {
-  for (const [k, s] of Object.entries(sliders)) {
-    s.el.addEventListener("input", () => {
-      state[k] = +s.el.value;
-      if (state.preset) stopPreset();
-      if (!state.running && sim) snapshot();
-      syncControls();
-    });
+function setMain(N, ss) {
+  if (N === state.N && ss === state.ss) return;
+  state.N = N;
+  state.ss = ss;
+  sim.resample(N, ss);
+  snapshot();
+  syncControls();
+}
+
+// comparison model
+function syncCompare() {
+  const g = state.ghost;
+  $("cmpKind").value = g.kind;
+  const fam = g.kind === "parcels" ? "parcels" : "fvm";
+  $("cmpNField").hidden = g.kind === "none";
+  $("cmpSsField").hidden = g.kind !== "parcels";
+  $("cmpNLabel").textContent = g.kind === "parcels" ? "Parcels" : "Cells";
+  const sel = $("cmpN");
+  if (sel.dataset.fam !== fam) {
+    sel.dataset.fam = fam;
+    sel.replaceChildren(...CMP_SIZES[fam].map((n) => { const o = document.createElement("option"); o.value = n; o.textContent = n; return o; }));
   }
+  sel.value = String(g.n);
+  $("cmpSs").checked = g.ss;
+  $("cmpReadout").hidden = g.kind === "none";
+}
+function setGhost(kind, n, ss) {
+  if (kind !== "none") {
+    const sizes = CMP_SIZES[kind === "parcels" ? "parcels" : "fvm"];
+    if (!sizes.includes(n)) n = kind === "parcels" ? 4 : 20;
+  }
+  state.ghost = { kind, n, ss };
+  sim.set_ghost(kind, n, ss);
+  for (const row of history) { row.gQ = NaN; row.gTwo = NaN; row.gTao = NaN; }
+  snapshot();
+  syncCompare();
+}
+const QUICK = [
+  { label: "4 vs 40 parcels", main: [4, true], ghost: ["parcels", 40, true] },
+  { label: "Correction on vs off", main: [4, true], ghost: ["parcels", 4, false] },
+  { label: "4 parcels vs 4 cells", main: [4, true], ghost: ["fvm_vanleer", 4, false] },
+  { label: "vs fine grid", main: null, ghost: ["fvm_vanleer", 200, false] },
+];
+
+function bindControls() {
+  for (const [k, inp] of Object.entries(inputs)) {
+    inp.range.addEventListener("input", () => {
+      if (state.onRelease) { pending[k] = +inp.range.value; syncControls(); }
+      else applyInput(k, +inp.range.value);
+    });
+    inp.range.addEventListener("change", () => applyInput(k, +inp.range.value));
+    inp.num.addEventListener("change", () => applyInput(k, parseFloat(inp.num.value)));
+    inp.num.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.num.blur(); });
+  }
+  const fan = $("fanSpeeds");
+  for (const [label, v] of FAN_SPEEDS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.dataset.v = v;
+    b.textContent = label;
+    b.title = `${v} m³/h`;
+    b.addEventListener("click", () => applyInput("V", v));
+    fan.appendChild(b);
+  }
+  $("onRelease").addEventListener("change", (e) => { state.onRelease = e.target.checked; });
   const sp = $("speed");
   for (const v of SPEEDS) {
     const b = document.createElement("button");
@@ -684,43 +894,61 @@ function bindControls() {
     b.dataset.id = def.id;
     b.textContent = def.label;
     b.title = def.text;
-    b.disabled = true;
     b.addEventListener("click", () => startPreset(def));
     pr.appendChild(b);
   }
   $("presetStop").addEventListener("click", stopPreset);
   $("pause").addEventListener("click", () => { state.running = !state.running; syncControls(); });
   $("reset").addEventListener("click", () => { stopPreset(); resetCoil(state.Tai); });
-  $("nParcels").addEventListener("change", (e) => {
-    state.N = +e.target.value;
-    sim.resample(state.N, state.ss);
-    refreshInfo();
-    snapshot();
-  });
-  $("ssCorr").addEventListener("change", (e) => {
-    state.ss = e.target.checked;
-    sim.resample(state.N, state.ss);
-    refreshInfo();
-    snapshot();
-  });
+  $("steady").addEventListener("click", () => { stopPreset(); resetSteady(); });
+  $("nParcels").addEventListener("change", (e) => setMain(+e.target.value, state.ss));
+  $("ssCorr").addEventListener("change", (e) => setMain(state.N, e.target.checked));
+  $("cmpKind").addEventListener("change", (e) => setGhost(e.target.value, state.ghost.n, state.ghost.ss));
+  $("cmpN").addEventListener("change", (e) => setGhost(state.ghost.kind, +e.target.value, state.ghost.ss));
+  $("cmpSs").addEventListener("change", (e) => setGhost(state.ghost.kind, state.ghost.n, e.target.checked));
+  const quick = $("cmpQuick");
+  for (const q of QUICK) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = q.label;
+    b.addEventListener("click", () => {
+      if (q.main) setMain(...q.main);
+      setGhost(...q.ghost);
+    });
+    quick.appendChild(b);
+  }
   $("csv").addEventListener("click", downloadCsv);
-  for (const id of ["pause", "reset", "nParcels", "ssCorr"]) $(id).disabled = true;
+  syncCompare();
+  setEnabled(false);
+}
+function setEnabled(on) {
+  for (const el of document.querySelectorAll(".controls button, .controls select, .controls input")) el.disabled = !on;
 }
 
 // ------------------------------------------------------------------ readouts
+function signed(v, f) {
+  if (!Number.isFinite(v)) return "–";
+  return `${v >= 0 ? "+" : "−"}${f(Math.abs(v))}`;
+}
 function updateTiles() {
   if (!latest) return;
   const d = latest;
   $("qVal").textContent = fmt.W(d.Q);
   $("qSub").textContent = state.V > 0 ? `steady state ${fmt.W(d.Qss)}` : `free convection · steady ${fmt.W(d.Qss)}`;
   $("twoVal").textContent = fmt.C(d.Two);
-  $("twoSub").textContent = state.m > 0 ? `${fmt.K(state.Twi - d.Two)} below inlet` : "no flow: water at the outlet end";
-  if (state.Twi < state.Tai && state.m > 0) $("twoSub").textContent = `${fmt.K(d.Two - state.Twi)} above inlet`;
+  if (state.m <= 0) $("twoSub").textContent = "no flow: water at the outlet end";
+  else if (state.Twi < state.Tai) $("twoSub").textContent = `${fmt.K(d.Two - state.Twi)} above inlet`;
+  else $("twoSub").textContent = `${fmt.K(state.Twi - d.Two)} below inlet`;
   $("taoVal").textContent = fmt.C(d.Tao);
-  $("taoSub").textContent = state.V > 0 ? `${d.Tao >= state.Tai ? "+" : "−"}${fmt.K(Math.abs(d.Tao - state.Tai))} vs air in` : "no air flow";
-  const transit = state.m > 0 ? params.m_water / (state.m / 3600) : NaN;
+  $("taoSub").textContent = state.V > 0 ? `${signed(d.Tao - state.Tai, fmt.K)} vs air in` : "no air flow";
+  const transit = state.m > 0 ? meta.m_water / (state.m / 3600) : NaN;
   $("transitVal").textContent = state.m > 0 ? fmt.s(transit) : "–";
-  $("transitSub").textContent = state.m > 0 ? `${params.N} parcels, ${fmt.s(transit / params.N)} each` : "valve closed";
+  $("transitSub").textContent = state.m > 0 ? `${d.N} parcels, ${fmt.s(transit / d.N)} each` : "valve closed";
+  const ro = $("cmpReadout");
+  if (ghostOn() && d.ghost) {
+    const g = d.ghost;
+    ro.textContent = `Comparison now: ${fmt.W(g.Q)} (${signed(g.Q - d.Q, (v) => `${Math.round(v)} W`)}), water out ${fmt.C(g.Two)} (${signed(g.Two - d.Two, fmt.K)})`;
+  }
 }
 
 let tableClock = 0;
@@ -748,8 +976,9 @@ function updateTable(force) {
   }
 }
 function downloadCsv() {
-  const lines = ["time_s,water_flow_kgh,air_flow_m3h,water_in_C,air_in_C,heat_W,water_out_C,air_out_C,steady_heat_W"];
-  for (const d of history) lines.push([d.t.toFixed(2), d.m, d.V, d.Twi, d.Tai, d.Q.toFixed(2), d.Two.toFixed(3), Number.isFinite(d.Tao) ? d.Tao.toFixed(3) : "", d.Qss.toFixed(2)].join(","));
+  const num = (v, n) => (Number.isFinite(v) ? v.toFixed(n) : "");
+  const lines = ["time_s,water_flow_kgh,air_flow_m3h,water_in_C,air_in_C,heat_W,water_out_C,air_out_C,steady_heat_W,cmp_heat_W,cmp_water_out_C,cmp_air_out_C"];
+  for (const d of history) lines.push([num(d.t, 2), d.m, d.V, d.Twi, d.Tai, num(d.Q, 2), num(d.Two, 3), num(d.Tao, 3), num(d.Qss, 2), num(d.gQ, 2), num(d.gTwo, 3), num(d.gTao, 3)].join(","));
   const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -770,12 +999,12 @@ function frame(now) {
       stepSim(realDt * state.speed);
     }
     const devs = [Math.abs(state.Twi - state.Tai), ...latest.Tw.map((t) => Math.abs(t - state.Tai)), ...latest.Tb.map((t) => Math.abs(t - state.Tai))];
-    updateScale(Math.max(...devs));
+    updateScale(Math.max(...devs.filter(Number.isFinite)));
     if (frameNo % 6 === 0) { syncControls(); updateTiles(); }
     const windowS = WINDOW_FOR_SPEED[state.speed];
-    const tEnd = latest.t;
-    chartQ.draw(history, tEnd, windowS);
-    chartT.draw(history, tEnd, windowS);
+    chartQ.draw(history, latest.t, windowS);
+    chartT.draw(history, latest.t, windowS);
+    chartP.draw(latest);
     updateTable(false);
   }
   drawCoil(realDt);
@@ -804,13 +1033,13 @@ async function boot() {
     py.runPython(`import sys\nif "${root}" not in sys.path: sys.path.insert(0, "${root}")`);
     const mod = py.pyimport("fancoil_web");
     sim = mod.Sim(state.N, state.ss, state.Tai);
-    refreshInfo();
+    meta = callSim("meta");
     snapshot();
     record(latest);
     $("overlay").hidden = true;
-    for (const b of $("presets").children) b.disabled = false;
-    for (const id of ["pause", "reset", "nParcels", "ssCorr"]) $(id).disabled = false;
+    setEnabled(true);
     syncControls();
+    syncCompare();
     updateTiles();
     document.body.dataset.ready = "true";
   } catch (err) {

@@ -122,7 +122,8 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .segmented button { flex: 1; border: none; border-radius: 0; padding: 5px 0; border-right: 1px solid var(--axis); }
 .segmented button:last-child { border-right: none; }
 .segmented button[aria-checked="true"] { background: var(--accent); color: #ffffff; }
-.buttons { display: flex; gap: 8px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.buttons button { white-space: nowrap; padding: 6px 10px; }
 .hint { font-size: 13px; color: var(--text-secondary); margin: 8px 0 0; }
 .hint:empty { display: none; }
 
@@ -198,3 +199,25 @@ th { color: var(--text-secondary); font-weight: 500; }
 .about p, .about li { color: var(--text-primary); font-size: 14px; }
 .about ul { padding-left: 18px; }
 .foot { max-width: 1360px; margin: 0 auto; padding: 16px 24px 32px; color: var(--text-secondary); font-size: 13px; }
+
+/* round 2: typed values, fan speeds, comparison, profile chart */
+.field[hidden] { display: none; }
+.num { display: inline-flex; align-items: baseline; gap: 4px; }
+.num input {
+  width: 62px; font: inherit; font-variant-numeric: tabular-nums; text-align: right;
+  color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--grid); border-radius: 6px; padding: 1px 5px;
+  -moz-appearance: textfield; appearance: textfield;
+}
+.num input::-webkit-outer-spin-button, .num input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.num input:hover { border-color: var(--axis); }
+.num input.pending { border-color: var(--accent); border-style: dashed; }
+.num .unit { color: var(--text-secondary); font-size: 13px; min-width: 34px; }
+.segmented.small { margin-top: 6px; }
+.segmented.small button { font-size: 13px; padding: 3px 0; }
+.legend i.dot, .tooltip .tt-row i.dot { border-top-style: dotted; border-top-width: 2px; }
+.quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.quick button { font-size: 13px; padding: 4px 9px; }
+.readout { font-size: 13px; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+.readout[hidden] { display: none; }
+.chart-wrap canvas.tall { height: 250px; }

@@ -34,25 +34,31 @@
     <section class="panel">
       <h2>Inputs</h2>
       <div class="field">
-        <label for="mw">Water flow</label>
-        <output id="mwOut" for="mw"></output>
-        <input type="range" id="mw" min="0" max="150" step="1" value="100">
+        <label for="mwNum">Water flow</label>
+        <span class="num"><input type="number" id="mwNum" min="0" max="150" step="1"><span class="unit">kg/h</span></span>
+        <input type="range" id="mw" min="0" max="150" step="1" value="100" aria-label="Water flow, kg/h">
       </div>
       <div class="field">
-        <label for="va">Air flow</label>
-        <output id="vaOut" for="va"></output>
-        <input type="range" id="va" min="0" max="600" step="5" value="450">
+        <label for="vaNum">Air flow</label>
+        <span class="num"><input type="number" id="vaNum" min="0" max="600" step="5"><span class="unit">m³/h</span></span>
+        <input type="range" id="va" min="0" max="600" step="5" value="450" aria-label="Air flow, m³/h">
+        <div class="segmented small" role="radiogroup" aria-label="Fan speed" id="fanSpeeds"></div>
       </div>
       <div class="field">
-        <label for="twi">Water inlet</label>
-        <output id="twiOut" for="twi"></output>
-        <input type="range" id="twi" min="5" max="90" step="0.5" value="60">
+        <label for="twiNum">Water inlet</label>
+        <span class="num"><input type="number" id="twiNum" min="5" max="90" step="0.5"><span class="unit">°C</span></span>
+        <input type="range" id="twi" min="5" max="90" step="0.5" value="60" aria-label="Water inlet temperature, °C">
       </div>
       <div class="field">
-        <label for="tai">Air inlet</label>
-        <output id="taiOut" for="tai"></output>
-        <input type="range" id="tai" min="10" max="35" step="0.5" value="22">
+        <label for="taiNum">Air inlet</label>
+        <span class="num"><input type="number" id="taiNum" min="10" max="35" step="0.5"><span class="unit">°C</span></span>
+        <input type="range" id="tai" min="10" max="35" step="0.5" value="22" aria-label="Air inlet temperature, °C">
       </div>
+      <div class="field checkbox">
+        <input type="checkbox" id="onRelease" checked>
+        <label for="onRelease">Apply slider moves on release</label>
+      </div>
+      <p class="hint">On release, a slider move becomes one clean step. Type a value to set it exactly.</p>
       <p class="hint" id="rangeHint"></p>
     </section>
 
@@ -80,8 +86,33 @@
       <div class="buttons">
         <button type="button" id="pause">Pause</button>
         <button type="button" id="reset">Reset</button>
+        <button type="button" id="steady">Steady state</button>
       </div>
-      <p class="hint">Reset puts the whole coil at the air inlet temperature.</p>
+      <p class="hint">Reset fills the coil with water at the air inlet temperature. Steady state starts from the exact steady profile for the current inputs.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Compare</h2>
+      <div class="field">
+        <label for="cmpKind">Comparison model</label>
+        <select id="cmpKind">
+          <option value="none" selected>None</option>
+          <option value="parcels">Moving parcels</option>
+          <option value="fvm_vanleer">Finite volumes, van Leer</option>
+          <option value="fvm_upwind">Finite volumes, upwind</option>
+        </select>
+      </div>
+      <div class="field" id="cmpNField" hidden>
+        <label for="cmpN" id="cmpNLabel">Parcels</label>
+        <select id="cmpN"></select>
+      </div>
+      <div class="field checkbox" id="cmpSsField" hidden>
+        <input type="checkbox" id="cmpSs" checked>
+        <label for="cmpSs">Steady-state correction</label>
+      </div>
+      <div class="quick" id="cmpQuick"></div>
+      <p class="hint">The comparison runs with the same inputs, starts from the main model's current temperatures, and is drawn dotted.</p>
+      <p class="readout" id="cmpReadout" hidden></p>
     </section>
   </aside>
 
@@ -152,6 +183,17 @@
       </figure>
     </div>
 
+    <figure class="card chart-card">
+      <div class="chart-head">
+        <h3>Temperature along the tube</h3>
+        <div class="legend" id="legendP"></div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="chartP" class="tall" role="img" aria-label="Water and body temperature along the tube, with the exact steady-state profile"></canvas>
+        <div class="tooltip" id="tipP" hidden></div>
+      </div>
+    </figure>
+
     <details class="card table-card">
       <summary>Data table</summary>
       <div class="table-actions">
@@ -175,6 +217,7 @@
       <h3>The model</h3>
       <p>The water in the coil is a train of well-mixed parcels moving through a fixed mesh of tube-and-fin cells. Each parcel exchanges heat with the body cells it overlaps, and the body exchanges heat with the air. Because the parcels move with the water, temperature fronts travel through the tube without being smeared out, even with only a few parcels. Between two parcel shifts the equations are linear and are solved exactly with a matrix exponential.</p>
       <p>The steady-state correction adds a small term to each step so that the model hits the exact steady state of the underlying equations with any number of parcels. Switch it off and try 2 parcels to see the difference.</p>
+      <p>Compare runs a second model next to the first. A conventional finite-volume grid smears temperature fronts (numerical diffusion), so with the same number of cells heat reaches the outlet too early. Try <em>4 parcels vs 4 cells</em> with <em>Cold start</em>.</p>
     </div>
     <div>
       <h3>Where it comes from</h3>

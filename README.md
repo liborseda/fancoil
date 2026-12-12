@@ -62,6 +62,11 @@ print(res.Q[-1], res.T_wo[-1])
 
 ## Browser simulator
 
+The page lets you set inputs as clean steps (typed values, slider moves applied on
+release, fan-speed buttons), start from the exact steady state, see the temperature
+profile along the tube against the exact steady-state profile, and run a second
+model alongside (more or fewer parcels, correction off, or a finite-volume grid).
+
 `web/` holds the page. `web/build_site.py` assembles it with the package sources
 into `_site/`, and the `Pages` workflow publishes that to GitHub Pages on every
 push to `main`. To preview locally:

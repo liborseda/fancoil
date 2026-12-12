@@ -11,6 +11,7 @@ import numpy as np
 
 from .engine import StepResult
 from .params import CoilParams
+from .steady import steady_state
 
 
 class FVMCoil:
@@ -27,6 +28,15 @@ class FVMCoil:
         self.Tw = np.full(self.N, 0.0) + T_water
         self.Tb = np.full(self.N, 0.0) + (T_water if T_body is None else T_body)
         self.time = 0.0
+
+    def reset_steady(self, m_w: float, V_a: float, T_wi: float, T_ai: float) -> None:
+        """Start from the exact steady state of the model PDE (cell averages).
+
+        The grid's own steady state differs slightly (numerical diffusion), so a
+        coarse grid drifts a little from here."""
+        s = steady_state(self.params, max(float(m_w), 0.0), V_a, T_wi, T_ai)
+        tw, tb = s.cell_averages(np.linspace(0.0, 1.0, self.N + 1))
+        self.reset(tw, tb)
 
     @property
     def T_water(self) -> np.ndarray:

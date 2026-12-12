@@ -178,3 +178,51 @@ def test_fvm_reference_steady_state():
     res = fc.simulate(model, np.arange(0.0, 600.0, 1.0), m, v, 60.0, 25.0)
     assert res.Q[-1] == pytest.approx(exact.Q, rel=1e-4)
     assert res.T_wo[-1] == pytest.approx(exact.T_wo, abs=1e-3)
+
+
+@pytest.mark.parametrize("n_parcels", [2, 4, 20])
+@pytest.mark.parametrize("flow_kgh, air_m3h", [(100, 450), (20, 300), (150, 600)])
+def test_reset_steady_is_a_fixed_point(n_parcels, flow_kgh, air_m3h):
+    m, v = flow_kgh / 3600, air_m3h / 3600
+    s = fc.steady_state(P, m, v, 60.0, 22.0)
+    coil = fc.ParcelCoil(P, n_parcels)
+    coil.reset_steady(m, v, 60.0, 22.0)
+    assert coil.heat_rate(v, 22.0) == pytest.approx(s.Q, rel=1e-9)
+    z0 = coil.z.copy()
+    t = np.arange(0.0, 60.0, 0.37)
+    r = fc.simulate(coil, t, m, v, 60.0, 22.0)
+    assert np.max(np.abs(r.Q[1:] - s.Q)) < 1e-6 * s.Q
+    assert np.max(np.abs(r.T_wo[1:] - s.T_wo)) < 1e-6
+
+
+def test_reset_steady_without_flow_is_air_temperature():
+    coil = fc.ParcelCoil(P, 4)
+    coil.reset_steady(0.0, 450 / 3600, 60.0, 22.0)
+    assert np.allclose(coil.T_water[1:], 22.0) and np.allclose(coil.T_body, 22.0)
+    assert coil.heat_rate(450 / 3600, 22.0) == 0.0
+
+
+def test_fvm_reset_steady_starts_close_to_steady_state():
+    m, v = 100 / 3600, 450 / 3600
+    s = fc.steady_state(P, m, v, 60.0, 22.0)
+    fvm = fc.FVMCoil(P, 200)
+    fvm.reset_steady(m, v, 60.0, 22.0)
+    assert fvm.heat_rate(v, 22.0) == pytest.approx(s.Q, rel=1e-9)
+    r = fc.simulate(fvm, np.arange(0.0, 30.0, 0.1), m, v, 60.0, 22.0)
+    assert np.max(np.abs(r.Q - s.Q)) < 2e-3 * s.Q
+
+
+def test_cell_averages_integrate_the_profile():
+    s = fc.steady_state(P, 50 / 3600, 350 / 3600, 70.0, 20.0)
+    edges = np.array([0.0, 0.1, 0.1, 0.45, 1.0])
+    tw, tb = s.cell_averages(edges)
+    x = np.linspace(0, 1, 200001)
+    for (a, b), w in zip(zip(edges[:-1], edges[1:]), tw):
+        if b > a:
+            sel = (x >= a) & (x <= b)
+            y, xs = s.water_profile(x[sel]), x[sel]
+            integral = np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(xs))
+            assert w == pytest.approx(integral / (b - a), rel=1e-7)
+        else:
+            assert w == pytest.approx(float(s.water_profile(a)))
+    assert np.allclose(tb - 20.0, s.body_ratio * (tw - 20.0))
