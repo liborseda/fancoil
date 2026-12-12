@@ -36,6 +36,10 @@ class FVMCoil:
     def T_body(self) -> np.ndarray:
         return self.Tb.copy()
 
+    @property
+    def T_outlet(self) -> float:
+        return float(self.Tw[-1])
+
     def stored_energy(self) -> float:
         p = self.params
         return p.C_water / self.N * self.Tw.sum() + p.C_body / self.N * self.Tb.sum()

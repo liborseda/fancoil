@@ -30,6 +30,9 @@ Differences from the original:
 
 - the parcel-train phase is part of the state, so steps can end anywhere
   between two parcel shifts and zero water flow needs no fallback model;
+- the entering parcel fills from the inlet and the exiting parcel drains at
+  the outlet face, so the outlet temperature is continuous in time and stays
+  right while the valve is closed;
 - optional second-order Magnus integration of each segment;
 - plain NumPy (no SciPy), so the engine can run in the browser via Pyodide.
 
