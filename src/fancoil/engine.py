@@ -303,5 +303,5 @@ class ParcelCoil:
         self.energy_to_air += energy
         q = energy / dt
         t_wo = outlet_integral / dt if m_w > 0 else self.z[N]
-        t_ao = T_ai + q / (p.cv_air * V_a) if V_a > 0 else np.nan
+        t_ao = p.air_outlet_temperature(q, V_a, T_ai)
         return StepResult(q, t_wo, t_ao, exits)

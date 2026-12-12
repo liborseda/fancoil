@@ -104,5 +104,5 @@ class FVMCoil:
         self.time += dt
         q = energy / dt
         t_wo = out_heat / dt if m_w > 0 else tw[-1]
-        t_ao = T_ai + q / (p.cv_air * V_a) if V_a > 0 else np.nan
+        t_ao = p.air_outlet_temperature(q, V_a, T_ai)
         return StepResult(q, t_wo, t_ao, [])

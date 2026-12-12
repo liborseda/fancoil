@@ -33,6 +33,10 @@ Differences from the original:
 - the entering parcel fills from the inlet and the exiting parcel drains at
   the outlet face, so the outlet temperature is continuous in time and stays
   right while the valve is closed;
+- the published air-side polynomial is used unchanged between 250 and
+  450 m³/h and extended outside it (air capacity limit at low flow, free
+  convection at fan off, a V^0.6 power law above), because the raw
+  polynomial rises again below its minimum at 257 m³/h;
 - optional second-order Magnus integration of each segment;
 - plain NumPy (no SciPy), so the engine can run in the browser via Pyodide.
 

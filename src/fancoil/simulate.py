@@ -42,7 +42,7 @@ def simulate(model, t, m_w, V_a, T_wi, T_ai, record_states: bool = False) -> Res
     t_ao = np.empty(n)
     q[0] = model.heat_rate(u["V_a"][0], u["T_ai"][0])
     t_wo[0] = getattr(model, "T_outlet", model.T_water[-1])
-    t_ao[0] = u["T_ai"][0] + q[0] / (model.params.cv_air * u["V_a"][0]) if u["V_a"][0] > 0 else np.nan
+    t_ao[0] = model.params.air_outlet_temperature(q[0], u["V_a"][0], u["T_ai"][0])
     states_w, states_b, phases = [], [], []
     if record_states:
         states_w.append(model.T_water)

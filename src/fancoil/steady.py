@@ -64,5 +64,5 @@ def steady_state(params: CoilParams, m_w: float, V_a: float, T_wi: float, T_ai: 
         eff = 1.0 - np.exp(-ntu)
         q = m_w * params.cp_water * eff * (T_wi - T_ai)
         t_wo = T_wi - q / (m_w * params.cp_water)
-    t_ao = T_ai + q / (params.cv_air * V_a) if V_a > 0 else np.nan
+    t_ao = params.air_outlet_temperature(q, V_a, T_ai)
     return SteadyState(q, t_wo, t_ao, ntu, eff, ua_wb, ua_ba, T_wi, T_ai)

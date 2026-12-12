@@ -28,8 +28,49 @@ def test_expm_matches_scipy():
 def test_ua_models():
     assert P.UA_wb(100 / 3600) == pytest.approx(43.134 * 100**0.29167)
     assert P.UA_wb(0.0) == pytest.approx(43.134 * 3.0**0.29167)  # clamped below 3 kg/h
-    v = 450 / 3600
-    assert P.UA_ba(v) == pytest.approx(21896 * v * v - 3132.3 * v + 260.88)
+    for m3h in (250, 300, 450):
+        v = m3h / 3600
+        assert P.UA_ba(v) == pytest.approx(21896 * v * v - 3132.3 * v + 260.88)  # fit used unchanged
+
+
+def test_extended_air_ua_is_continuous_and_physical():
+    ua = P.UA_ba
+    lo, hi = ua.V_lo, ua.V_hi
+    assert ua(lo * (1 - 1e-9)) == pytest.approx(ua(lo), rel=1e-6)
+    assert ua(hi * (1 + 1e-9)) == pytest.approx(ua(hi), rel=1e-6)
+    assert ua(0.0) == pytest.approx(ua.natural) and ua.forced(0.0) == 0.0
+    assert ua.high_exponent == pytest.approx(0.596, abs=1e-3)
+    # forced part tends to the air capacity rate at low flow
+    v = 1.0 / 3600
+    assert ua.forced(v) / (P.cv_air * v) == pytest.approx(1.0, abs=0.01)
+    # monotone, apart from the published fit's own 0.1 W/K dip between 250 and 257 m3/h
+    flows = np.linspace(0, 1200, 2401) / 3600
+    vals = np.array([ua(f) for f in flows])
+    outside_dip = ~((flows >= lo) & (flows <= 258 / 3600))
+    assert np.all(np.diff(vals)[outside_dip[1:]] > 0)
+    dip = vals[~outside_dip]
+    assert dip[0] - dip.min() < 0.15
+
+
+@pytest.mark.parametrize("t_wi, t_ai", [(60.0, 30.0), (7.0, 27.0)])
+def test_air_outlet_stays_between_inlets(t_wi, t_ai):
+    for kgh in (1, 20, 100, 150):
+        for m3h in np.linspace(1, 800, 160):
+            s = fc.steady_state(P, kgh / 3600, m3h / 3600, t_wi, t_ai)
+            frac = (s.T_ao - t_ai) / (t_wi - t_ai)
+            assert 0.0 <= frac <= 1.0, (kgh, m3h, frac)
+    assert np.isnan(fc.steady_state(P, 100 / 3600, 0.0, t_wi, t_ai).T_ao)
+
+
+def test_fan_off_gives_free_convection_only():
+    coil = fc.ParcelCoil(P, 4)
+    coil.reset(30.0)
+    t = np.arange(0.0, 600.0, 1.0)
+    r = fc.simulate(coil, t, 100 / 3600, 0.0, 60.0, 30.0)
+    s = fc.steady_state(P, 100 / 3600, 0.0, 60.0, 30.0)
+    assert np.all(np.isnan(r.T_ao))
+    assert r.Q[-1] == pytest.approx(s.Q, rel=1e-6)
+    assert 0.05 < s.Q / fc.steady_state(P, 100 / 3600, 450 / 3600, 60.0, 30.0).Q < 0.25
 
 
 @pytest.mark.parametrize("n_parcels", [1, 4, 20])
