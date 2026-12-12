@@ -6,8 +6,13 @@ well-mixed parcels ("sausages") moving through a fixed mesh of tube-and-fin
 cells, so temperature fronts travel at the water velocity without numerical
 diffusion, even with a handful of parcels.
 
-Status: early development. The dry-coil engine works; wet coil (condensation)
-and browser visualisation are next.
+**Try it in the browser: <https://liborseda.github.io/fancoil/>**. The page runs
+this package through Pyodide; no install needed.
+
+![The browser simulator: hot water reaching a cold coil](web/screenshot.png)
+
+Status: early development. The dry-coil engine and the browser simulator work;
+wet coil (condensation) is planned.
 
 ## Origin
 
@@ -54,6 +59,18 @@ t = np.arange(0, 300.0, 1.0)
 res = fc.simulate(coil, t, m_w=100/3600, V_a=450/3600, T_wi=np.where(t < 100, 60.0, 70.0), T_ai=30.0)
 print(res.Q[-1], res.T_wo[-1])
 ```
+
+## Browser simulator
+
+`web/` holds the page. `web/build_site.py` assembles it with the package sources
+into `_site/`, and the `Pages` workflow publishes that to GitHub Pages on every
+push to `main`. To preview locally:
+
+```bash
+python web/build_site.py && python -m http.server -d _site 8000
+```
+
+then open <http://localhost:8000>. Pyodide is loaded from cdn.jsdelivr.net.
 
 ## Development
 

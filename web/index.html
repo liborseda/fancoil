@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fancoil · moving-parcel fan-coil simulator</title>
+<meta name="description" content="Interactive simulation of a fan-coil heat exchanger with the convection-oriented (moving parcel) model, running the fancoil Python package in the browser.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="viz-root">
+<header class="top">
+  <div class="title">
+    <h1>fancoil</h1>
+    <p class="subtitle">A fan-coil heat exchanger simulated with moving water parcels. The Python engine runs in your browser.</p>
+  </div>
+  <nav class="links">
+    <a href="https://github.com/liborseda/fancoil">Source on GitHub</a>
+    <a href="#about">How it works</a>
+  </nav>
+</header>
+
+<main class="layout">
+  <aside class="controls" aria-label="Simulation controls">
+    <section class="panel">
+      <h2>Scenarios</h2>
+      <div class="presets" id="presets"></div>
+      <div class="preset-status" id="presetStatus" hidden>
+        <span id="presetText"></span>
+        <button type="button" class="link-button" id="presetStop">Stop</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Inputs</h2>
+      <div class="field">
+        <label for="mw">Water flow</label>
+        <output id="mwOut" for="mw"></output>
+        <input type="range" id="mw" min="0" max="150" step="1" value="100">
+      </div>
+      <div class="field">
+        <label for="va">Air flow</label>
+        <output id="vaOut" for="va"></output>
+        <input type="range" id="va" min="0" max="600" step="5" value="450">
+      </div>
+      <div class="field">
+        <label for="twi">Water inlet</label>
+        <output id="twiOut" for="twi"></output>
+        <input type="range" id="twi" min="5" max="90" step="0.5" value="60">
+      </div>
+      <div class="field">
+        <label for="tai">Air inlet</label>
+        <output id="taiOut" for="tai"></output>
+        <input type="range" id="tai" min="10" max="35" step="0.5" value="22">
+      </div>
+      <p class="hint" id="rangeHint"></p>
+    </section>
+
+    <section class="panel">
+      <h2>Simulation</h2>
+      <div class="field">
+        <span class="label" id="speedLabel">Speed</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="speedLabel" id="speed"></div>
+      </div>
+      <div class="field">
+        <label for="nParcels">Water parcels</label>
+        <select id="nParcels">
+          <option value="2">2</option>
+          <option value="4">4</option>
+          <option value="8">8</option>
+          <option value="12">12</option>
+          <option value="20" selected>20</option>
+          <option value="40">40</option>
+        </select>
+      </div>
+      <div class="field checkbox">
+        <input type="checkbox" id="ssCorr" checked>
+        <label for="ssCorr">Steady-state correction</label>
+      </div>
+      <div class="buttons">
+        <button type="button" id="pause">Pause</button>
+        <button type="button" id="reset">Reset</button>
+      </div>
+      <p class="hint">Reset puts the whole coil at the air inlet temperature.</p>
+    </section>
+  </aside>
+
+  <section class="stage">
+    <div class="tiles" aria-label="Current values">
+      <div class="tile hero">
+        <div class="tile-label">Heat output</div>
+        <div class="tile-value" id="qVal">–</div>
+        <div class="tile-sub" id="qSub">&nbsp;</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Water outlet</div>
+        <div class="tile-value" id="twoVal">–</div>
+        <div class="tile-sub" id="twoSub">&nbsp;</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Air outlet</div>
+        <div class="tile-value" id="taoVal">–</div>
+        <div class="tile-sub" id="taoSub">&nbsp;</div>
+      </div>
+      <div class="tile">
+        <div class="tile-label">Water transit time</div>
+        <div class="tile-value" id="transitVal">–</div>
+        <div class="tile-sub" id="transitSub">&nbsp;</div>
+      </div>
+    </div>
+
+    <figure class="card coil-card">
+      <div class="coil-wrap">
+        <canvas id="coil" role="img" aria-label="Coil schematic: water parcels moving through the tube, coloured by temperature"></canvas>
+        <div class="overlay" id="overlay">
+          <div class="overlay-box">
+            <div class="spinner" aria-hidden="true"></div>
+            <div id="loadText">Loading the Python runtime…</div>
+          </div>
+        </div>
+      </div>
+      <figcaption>
+        <div class="legend-scale">
+          <span class="legend-title">Temperature</span>
+          <canvas id="scale" aria-hidden="true"></canvas>
+          <div class="scale-ticks" id="scaleTicks"></div>
+        </div>
+        <p class="caption-text">Inner stripe: water parcels. Outer band: tube and fins, one body cell per parcel slot. Grey means air inlet temperature, red hotter, blue colder.</p>
+      </figcaption>
+    </figure>
+
+    <div class="charts">
+      <figure class="card chart-card">
+        <div class="chart-head">
+          <h3>Heat output to the air</h3>
+          <div class="legend" id="legendQ"></div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartQ" role="img" aria-label="Heat output over time"></canvas>
+          <div class="tooltip" id="tipQ" hidden></div>
+        </div>
+      </figure>
+      <figure class="card chart-card">
+        <div class="chart-head">
+          <h3>Temperatures</h3>
+          <div class="legend" id="legendT"></div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartT" role="img" aria-label="Water and air temperatures over time"></canvas>
+          <div class="tooltip" id="tipT" hidden></div>
+        </div>
+      </figure>
+    </div>
+
+    <details class="card table-card">
+      <summary>Data table</summary>
+      <div class="table-actions">
+        <span class="hint">Last 60 simulated seconds, every 5 s.</span>
+        <button type="button" id="csv">Download full history (CSV)</button>
+      </div>
+      <div class="table-scroll">
+        <table id="dataTable">
+          <thead><tr><th>time [s]</th><th>water flow [kg/h]</th><th>air flow [m³/h]</th><th>water in [°C]</th><th>air in [°C]</th><th>heat [W]</th><th>water out [°C]</th><th>air out [°C]</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+</main>
+
+<section class="about" id="about">
+  <h2>How it works</h2>
+  <div class="about-grid">
+    <div>
+      <h3>The model</h3>
+      <p>The water in the coil is a train of well-mixed parcels moving through a fixed mesh of tube-and-fin cells. Each parcel exchanges heat with the body cells it overlaps, and the body exchanges heat with the air. Because the parcels move with the water, temperature fronts travel through the tube without being smeared out, even with only a few parcels. Between two parcel shifts the equations are linear and are solved exactly with a matrix exponential.</p>
+      <p>The steady-state correction adds a small term to each step so that the model hits the exact steady state of the underlying equations with any number of parcels. Switch it off and try 2 parcels to see the difference.</p>
+    </div>
+    <div>
+      <h3>Where it comes from</h3>
+      <p>The convection-oriented heat exchanger model was developed by Jiří Dostál and Vladimír Havlena:</p>
+      <ul>
+        <li>J. Dostál, V. Havlena, <a href="https://doi.org/10.1109/ICCA.2016.7505301">Convection Oriented Heat Exchanger Model</a>, IEEE ICCA 2016.</li>
+        <li>J. Dostál, V. Havlena, <a href="https://doi.org/10.3390/math9202609">Mixed Mesh Finite Volume Method for 1D Hyperbolic Systems with Application to Plug-Flow Heat Exchangers</a>, Mathematics 9(20) 2609, 2021, with <a href="https://github.com/dostaji4/MMFVM-HX-Model">MATLAB code</a>.</li>
+      </ul>
+      <p>The coil parameters are the fan-coil unit fitted to measured data in that code. This page runs an independent Python implementation, <a href="https://github.com/liborseda/fancoil">fancoil</a>, in the browser through <a href="https://pyodide.org">Pyodide</a>.</p>
+    </div>
+    <div>
+      <h3>Limits</h3>
+      <p><strong>Dry coil only.</strong> When the coil is colder than the air's dew point, a real coil also condenses water. That latent heat isn't modelled yet, so cooling results are sensible heat only.</p>
+      <p><strong>Air flow outside 250–450 m³/h</strong> uses an extension of the published heat-transfer fit: it is limited by what the air can carry at low flow, adds 10 W/K of free convection with the fan off, and grows as flow<sup>0.6</sup> above 450 m³/h. These are assumptions, not measurements.</p>
+      <p><strong>Outlet temperature steps</strong> a little each time a parcel leaves the coil, because each parcel is well mixed. With the steady-state correction on, it also ripples slightly while the coil is far from steady state. Both shrink with more parcels.</p>
+      <p>Water flow above about 150 kg/h is outside the range of the fitted data.</p>
+    </div>
+  </div>
+</section>
+
+<footer class="foot">
+  <span>fancoil is MIT licensed. Model and default parameters after Dostál &amp; Havlena (MIT-licensed MATLAB code).</span>
+</footer>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
