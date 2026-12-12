@@ -33,24 +33,38 @@ def _parcel_outlet_temperature(model, m_w, dt, exits, fallback, phase0=0.0):
     parcel mass, and carries its temperature at the moment it has fully left.
     Water leaving during a step therefore belongs to known parcels; the mean
     outlet temperature of the step is the mass-weighted mean of their
-    temperatures. The parcel still leaving at the end uses its current value.
+    temperatures.
+
+    The parcel still leaving at the end of the run has no exit temperature
+    yet; water attributed to it gets the last known exit temperature (held,
+    like the staircase output of the original code). For parcels whose exit
+    was interrupted by a period of zero flow the attribution is not
+    meaningful, and the instantaneous value (`fallback`, temperature of the
+    parcel at the outlet) is used.
     """
     m_e = model.parcel_mass
-    temps = np.array([e[1] for e in exits] + [model.T_water[-1]])
-    mu = np.concatenate(([0.0], np.cumsum(np.maximum(m_w[:-1], 0.0) * dt)))  # cumulative outflow
+    temps = np.array([e[1] for e in exits])
+    flow = np.maximum(m_w[:-1], 0.0) * dt
+    mu = np.concatenate(([0.0], np.cumsum(flow)))  # cumulative outflow at step boundaries
     # parcel j left while mu in [(j - phase0) m_e, (j + 1 - phase0) m_e]
     mu_edges = (np.arange(len(temps) + 1) - phase0) * m_e
-    mu_edges[-1] = max(mu_edges[-1], mu[-1] + m_e)
+    cum = np.concatenate(([0.0], np.cumsum(temps * m_e)))
 
-    def integral(x):  # integral of T(mu) d mu from 0 to x
+    def integral(x):  # integral of T(mu) d mu from mu_edges[0]; beyond the last edge T is held
         j = np.clip(np.searchsorted(mu_edges, x, side="right") - 1, 0, len(temps) - 1)
-        cum = np.concatenate(([0.0], np.cumsum(temps * m_e)))
         return cum[j] + temps[j] * (x - mu_edges[j])
 
     out = np.array(fallback, dtype=float)
     lo, hi = mu[:-1], mu[1:]
-    flowing = hi - lo > 1e-15
-    out[flowing] = (integral(hi[flowing]) - integral(lo[flowing])) / (hi[flowing] - lo[flowing])
+    usable = flow > 1e-15
+    # parcels whose exit spans a stagnant period: use the instantaneous value
+    stagnant = np.flatnonzero(flow <= 1e-15)
+    if stagnant.size:
+        j_stag = np.unique(np.searchsorted(mu_edges, mu[stagnant], side="right") - 1)
+        j_stag = j_stag[(j_stag >= 0) & (j_stag < len(temps))]
+        for j in j_stag:
+            usable &= ~((hi > mu_edges[j]) & (lo < mu_edges[j + 1]))
+    out[usable] = (integral(hi[usable]) - integral(lo[usable])) / (hi[usable] - lo[usable])
     return out
 
 
