@@ -1,0 +1,56 @@
+# fancoil
+
+Dynamic simulation of fan-coil (water-to-air) heat exchangers with the
+**convection-oriented heat exchanger model**: the water is a train of
+well-mixed parcels ("sausages") moving through a fixed mesh of tube-and-fin
+cells, so temperature fronts travel at the water velocity without numerical
+diffusion, even with a handful of parcels.
+
+Status: early development. The dry-coil engine works; wet coil (condensation)
+and browser visualisation are next.
+
+## Origin
+
+The model was published by Jiří Dostál and Vladimír Havlena (Czech Technical
+University / Honeywell Prague Laboratory):
+
+- J. Dostál, V. Havlena, *Convection Oriented Heat Exchanger Model*, IEEE ICCA 2016,
+  doi:10.1109/ICCA.2016.7505301
+- J. Dostál, V. Prajzner, V. Havlena, *Convection Oriented Heat Exchanger Model –
+  Identification*, CLIMA 2016, Aalborg
+- J. Dostál, V. Havlena, *Mixed Mesh Finite Volume Method for 1D Hyperbolic Systems
+  with Application to Plug-Flow Heat Exchangers*, Mathematics 9(20) 2609, 2021,
+  doi:10.3390/math9202609 — MATLAB code: <https://github.com/dostaji4/MMFVM-HX-Model>
+
+This package is an independent Python implementation. The discretisation,
+the steady-state correction and the default fan-coil parameters follow the
+MIT-licensed MATLAB code (see `LICENSE`).
+
+Differences from the original:
+
+- the parcel-train phase is part of the state, so steps can end anywhere
+  between two parcel shifts and zero water flow needs no fallback model;
+- optional second-order Magnus integration of each segment;
+- plain NumPy (no SciPy), so the engine can run in the browser via Pyodide.
+
+## Quick start
+
+```python
+import numpy as np
+import fancoil as fc
+
+params = fc.dostal2021_fcu()
+coil = fc.ParcelCoil(params, n_parcels=20)
+coil.reset(T_water=30.0)
+
+t = np.arange(0, 300.0, 1.0)
+res = fc.simulate(coil, t, m_w=100/3600, V_a=450/3600, T_wi=np.where(t < 100, 60.0, 70.0), T_ai=30.0)
+print(res.Q[-1], res.T_wo[-1])
+```
+
+## Development
+
+```bash
+uv venv && uv pip install -e ".[dev]"
+pytest
+```

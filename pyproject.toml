@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fancoil"
+version = "0.1.0.dev0"
+description = "Dynamic fan-coil heat exchanger simulation with the convection-oriented (moving parcel) model"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.23"]
+
+[project.optional-dependencies]
+dev = ["pytest", "scipy", "matplotlib", "jupyter", "nbconvert", "ipykernel"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fancoil"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
