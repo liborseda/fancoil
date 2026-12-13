@@ -26,7 +26,10 @@ const state = {
   onRelease: true,
   preset: null, // {def, t0, base}
   ghost: { kind: "none", n: 4, ss: true },
+  ua: null, // {wb_ref, wb_exp, ba_mode, ba_ref, ba_exp, natural}
 };
+let uaDefaults = null;
+let uaCurves = null;
 let sim = null; // Python Sim proxy
 let meta = null; // {m_water, cv_air, cp_water}
 let latest = null; // last step: {t, Q, Two, Tao, phase, N, M, Tout, Tw, Tb, Qss, Twoss, Taoss, NTU, r, ghost}
@@ -353,7 +356,8 @@ function lineStyle(ctx, kind, color) {
 function legendKey(cls, color) {
   const key = document.createElement("i");
   if (cls) key.className = cls;
-  key.style.borderTopColor = color;
+  if (cls === "band") key.style.background = color;
+  else key.style.borderTopColor = color;
   return key;
 }
 
@@ -389,10 +393,10 @@ class HoverChart {
       this.legend.appendChild(span);
     }
   }
-  frame() {
+  frame(m = { l: 54, r: 122, t: 10, b: 26 }) {
     const { ctx, w, h } = fitCanvas(this.canvas);
     ctx.clearRect(0, 0, w, h);
-    const x0 = 54, x1 = w - 122, y0 = 10, y1 = h - 26;
+    const x0 = m.l, x1 = w - m.r, y0 = m.t, y1 = h - m.b;
     this.plot = { x0, x1, y0, y1, w, h };
     return ctx;
   }
@@ -654,7 +658,86 @@ class ProfileChart extends HoverChart {
   }
 }
 
-let chartQ, chartT, chartP;
+// heat-transfer coefficient against flow: current, published, operating point
+class UACurveChart extends HoverChart {
+  constructor(canvas, tip, legend, opts) {
+    super(canvas, tip, legend);
+    this.opts = opts;
+  }
+  legendEntries(samePub) {
+    const o = this.opts;
+    const e = [{ label: samePub ? "published" : "current", cls: "", color: theme[o.color] }];
+    if (!samePub) e.push({ label: "published", cls: "dash", color: theme.text2 });
+    if (o.cap) e.push({ label: "air capacity rate", cls: "thin", color: theme.context });
+    if (o.band) e.push({ label: "fitted range", cls: "band", color: theme.grid });
+    return e;
+  }
+  draw(curves, d) {
+    const o = this.opts;
+    const cur = curves && curves[o.cur], pub = curves && curves[o.pub];
+    if (cur !== this.curRef) { this.curRef = cur; this.samePub = !!cur && cur.every((v, i) => Math.abs(v - pub[i]) <= 1e-9 * Math.max(1, Math.abs(v))); }
+    const samePub = this.samePub;
+    this.setLegend(this.legendEntries(samePub));
+    const ctx = this.frame({ l: 48, r: 18, t: 12, b: 26 });
+    if (!curves || !d) return;
+    const { x0, x1, y0, y1 } = this.plot;
+    const xs = curves[o.x];
+    const xmax = xs[xs.length - 1];
+    const flow = state[o.flowKey], uaNow = d[o.uaKey];
+    const top = Math.max(...cur, ...pub, Number.isFinite(uaNow) ? uaNow : 0);
+    const dom = niceDomain(0, top, 10, true);
+    const X = (x) => x0 + (x / xmax) * (x1 - x0);
+    const Y = (v) => y1 - ((v - dom.lo) / (dom.hi - dom.lo)) * (y1 - y0);
+    if (o.band) {
+      ctx.fillStyle = theme.grid;
+      ctx.globalAlpha = 0.6;
+      ctx.fillRect(X(o.band[0]), y0, X(o.band[1]) - X(o.band[0]), y1 - y0);
+      ctx.globalAlpha = 1;
+    }
+    this.grid(ctx, dom, Y, (v) => `${v.toFixed(0)}`);
+    const step = niceStep(xmax, Math.max(2, Math.floor((x1 - x0) / 60)));
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = theme.text2;
+    for (let x = 0; x <= xmax + 1e-9; x += step) ctx.fillText(x === 0 ? `0 ${o.unit}` : `${x}`, X(x), y1 + 8);
+    this.baseline(ctx, y1);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0, y0 - 4, x1 - x0 + 2, y1 - y0 + 8); ctx.clip();
+    const line = (ys) => { ctx.beginPath(); ys.forEach((v, i) => (i ? ctx.lineTo(X(xs[i]), Y(v)) : ctx.moveTo(X(xs[i]), Y(v)))); ctx.stroke(); };
+    if (o.cap) { lineStyle(ctx, "thin", theme.context); line(curves[o.cap]); }
+    if (!samePub) { lineStyle(ctx, "ref", theme.text2); line(pub); }
+    lineStyle(ctx, "main", theme[o.color]); line(cur);
+    ctx.setLineDash([]);
+    ctx.restore();
+    // operating point with its value
+    if (Number.isFinite(uaNow)) {
+      const px = X(Math.min(flow, xmax)), py = Y(uaNow);
+      ctx.beginPath(); ctx.arc(px, py, 5, 0, 2 * Math.PI);
+      ctx.fillStyle = theme[o.color]; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = theme.surface; ctx.stroke();
+      ctx.font = `600 12px ${FONT}`;
+      ctx.fillStyle = theme.text;
+      ctx.textBaseline = "bottom";
+      const label = `${Math.round(uaNow)} W/K`;
+      const tw = ctx.measureText(label).width;
+      ctx.textAlign = px + 10 + tw > x1 ? "right" : "left";
+      ctx.fillText(label, ctx.textAlign === "right" ? px - 10 : px + 10, py - 6);
+    }
+    if (this.hoverX !== null && this.hoverX >= x0 && this.hoverX <= x1) {
+      const x = ((this.hoverX - x0) / (x1 - x0)) * xmax;
+      const i = Math.max(0, Math.min(xs.length - 2, Math.floor((x / xmax) * (xs.length - 1))));
+      const f = (x - xs[i]) / (xs[i + 1] - xs[i]);
+      const at = (ys) => ys[i] + f * (ys[i + 1] - ys[i]);
+      this.crosshair(ctx, this.hoverX, [[Y(at(cur)), theme[o.color]]]);
+      const rows = [{ value: `${at(cur).toFixed(1)} W/K`, label: samePub ? "published" : "current", cls: "", color: theme[o.color] }];
+      if (!samePub) rows.push({ value: `${at(pub).toFixed(1)} W/K`, label: "published", cls: "dash", color: theme.text2 });
+      if (o.cap) rows.push({ value: `${at(curves[o.cap]).toFixed(1)} W/K`, label: "air capacity rate", cls: "thin", color: theme.context });
+      this.showTip(`${Math.round(x)} ${o.unit}`, rows, this.hoverX);
+    } else this.tip.hidden = true;
+  }
+}
+
+let chartQ, chartT, chartP, chartUw, chartUa;
 function makeCharts() {
   chartQ = new TimeChart($("chartQ"), $("tipQ"), $("legendQ"), {
     series: [{ key: "Q", label: "heat output", short: "", color: "s1", ghost: "gQ" }],
@@ -675,6 +758,12 @@ function makeCharts() {
     value: (v) => fmt.C(v),
   });
   chartP = new ProfileChart($("chartP"), $("tipP"), $("legendP"));
+  chartUw = new UACurveChart($("chartUw"), $("tipUw"), $("legendUw"), {
+    x: "m", cur: "wb", pub: "wb0", color: "s1", unit: "kg/h", flowKey: "m", uaKey: "UAwb",
+  });
+  chartUa = new UACurveChart($("chartUa"), $("tipUa"), $("legendUa"), {
+    x: "v", cur: "ba", pub: "ba0", cap: "cap", band: [250, 450], color: "s2", unit: "m³/h", flowKey: "V", uaKey: "UAba",
+  });
 }
 
 // ------------------------------------------------------------------ simulation bridge
@@ -715,7 +804,7 @@ const resetSteady = () => restart(() => sim.reset_steady(state.m, state.V, state
 // ------------------------------------------------------------------ presets
 const PRESETS = [
   {
-    id: "paper", label: "Paper demo", reset: 30, speed: 5, duration: 200,
+    id: "paper", label: "Paper demo", reset: 30, speed: 5, duration: 200, publishedUA: true,
     text: "Dostál & Havlena (2021) demo: flow step, inlet step, fan ramp",
     at: (t) => ({ m: t < 50 ? 100 : 75, Twi: t < 100 ? 60 : 70, V: t < 160 ? 450 : t < 170 ? 450 - 20 * (t - 160) : 250, Tai: 30 }),
   },
@@ -743,6 +832,7 @@ const PRESETS = [
 
 function startPreset(def) {
   for (const k of Object.keys(pending)) delete pending[k];
+  if (def.publishedUA && !uaIsPublished()) applyUA({ ...uaDefaults });
   if (def.reset !== undefined) {
     state.Tai = def.at(0).Tai ?? state.Tai;
     resetCoil(def.reset);
@@ -802,6 +892,8 @@ function syncControls() {
   const hints = [];
   if (state.V > 0 && (state.V < 250 || state.V > 450)) hints.push("Air flow is outside the fitted 250–450 m³/h; the heat-transfer extension applies.");
   if (state.Twi < state.Tai) hints.push("Cooling: dry coil only, condensation isn't modelled.");
+  if (latest && state.m > 0 && state.V > 0 && Number.isFinite(latest.Taoss) && (state.Twi - state.Tai) * (latest.Taoss - state.Twi) > 0.02 * (state.Twi - state.Tai) ** 2)
+    hints.push("At steady state the air would leave beyond the water inlet temperature, which a real coil can't do: the tube → air UA is too high for this air flow.");
   $("rangeHint").textContent = hints.join(" ");
   if ($("nParcels").value !== String(state.N)) $("nParcels").value = String(state.N);
   if ($("ssCorr").checked !== state.ss) $("ssCorr").checked = state.ss;
@@ -853,6 +945,67 @@ const QUICK = [
   { label: "4 parcels vs 4 cells", main: [4, true], ghost: ["fvm_vanleer", 4, false] },
   { label: "vs fine grid", main: null, ghost: ["fvm_vanleer", 200, false] },
 ];
+
+// heat-transfer coefficients
+const UA_LOG = { min: 10, max: 2000 };
+const toLog = (v) => Math.round((1000 * Math.log(v / UA_LOG.min)) / Math.log(UA_LOG.max / UA_LOG.min));
+const fromLog = (x) => UA_LOG.min * (UA_LOG.max / UA_LOG.min) ** (x / 1000);
+const uaInputs = {
+  wb_ref: { range: $("wbRef"), num: $("wbRefNum"), digits: 0, log: true },
+  wb_exp: { range: $("wbExp"), num: $("wbExpNum"), digits: 2 },
+  ba_ref: { range: $("baRef"), num: $("baRefNum"), digits: 0, log: true },
+  ba_exp: { range: $("baExp"), num: $("baExpNum"), digits: 2 },
+  natural: { range: $("nat"), num: $("natNum"), digits: 0 },
+};
+function uaIsPublished() {
+  const a = state.ua, b = uaDefaults;
+  return a.ba_mode === b.ba_mode && ["wb_ref", "wb_exp", "ba_ref", "ba_exp", "natural"].every((k) => Math.abs(a[k] - b[k]) < 1e-6 * Math.max(1, Math.abs(b[k])));
+}
+function applyUA(ua) {
+  const u = state.ua = { ...ua };
+  u.natural = sim.set_ua(u.wb_ref, u.wb_exp, u.ba_mode, u.ba_ref, u.ba_exp, u.natural);
+  uaCurves = callSim("ua_curves");
+  if (!state.running) snapshot();
+  syncUA();
+}
+function setUAValue(k, v) {
+  const inp = uaInputs[k];
+  if (!Number.isFinite(v)) { syncUA(); return; }
+  v = Math.min(+inp.num.max, Math.max(+inp.num.min, v));
+  applyUA({ ...state.ua, [k]: v });
+}
+function syncUA() {
+  if (!state.ua) return;
+  for (const [k, inp] of Object.entries(uaInputs)) {
+    const v = state.ua[k];
+    if (document.activeElement !== inp.range) inp.range.value = inp.log ? toLog(v) : v;
+    if (document.activeElement !== inp.num) inp.num.value = (+v).toFixed(inp.digits);
+    inp.num.classList.remove("pending");
+  }
+  for (const b of $("baMode").children) b.setAttribute("aria-checked", b.dataset.v === state.ua.ba_mode ? "true" : "false");
+  $("baExpSub").textContent = state.ua.ba_mode === "power" ? "whole curve" : "above 450 m³/h";
+}
+function bindUA() {
+  for (const [k, inp] of Object.entries(uaInputs)) {
+    const fromRange = () => (inp.log ? fromLog(+inp.range.value) : +inp.range.value);
+    inp.range.addEventListener("input", () => {
+      inp.num.value = fromRange().toFixed(inp.digits);
+      inp.num.classList.add("pending");
+    });
+    inp.range.addEventListener("change", () => setUAValue(k, fromRange()));
+    inp.num.addEventListener("change", () => setUAValue(k, parseFloat(inp.num.value)));
+    inp.num.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.num.blur(); });
+  }
+  for (const b of $("baMode").children) b.addEventListener("click", () => applyUA({ ...state.ua, ba_mode: b.dataset.v }));
+  $("uaReset").addEventListener("click", () => applyUA({ ...uaDefaults }));
+}
+function updateUANow() {
+  if (!latest || !state.ua) return;
+  const d = latest;
+  const overall = d.UAwb * d.UAba / (d.UAwb + d.UAba);
+  const ntu = d.NTU < 0 ? "–" : d.NTU.toFixed(2);
+  $("uaNow").textContent = `Now: water → tube ${Math.round(d.UAwb)} W/K, tube → air ${Math.round(d.UAba)} W/K, overall ${Math.round(overall)} W/K, NTU ${ntu}${uaIsPublished() ? "" : " · modified"}`;
+}
 
 function bindControls() {
   for (const [k, inp] of Object.entries(inputs)) {
@@ -918,6 +1071,7 @@ function bindControls() {
     quick.appendChild(b);
   }
   $("csv").addEventListener("click", downloadCsv);
+  bindUA();
   syncCompare();
   setEnabled(false);
 }
@@ -1000,11 +1154,13 @@ function frame(now) {
     }
     const devs = [Math.abs(state.Twi - state.Tai), ...latest.Tw.map((t) => Math.abs(t - state.Tai)), ...latest.Tb.map((t) => Math.abs(t - state.Tai))];
     updateScale(Math.max(...devs.filter(Number.isFinite)));
-    if (frameNo % 6 === 0) { syncControls(); updateTiles(); }
+    if (frameNo % 6 === 0) { syncControls(); updateTiles(); updateUANow(); }
     const windowS = WINDOW_FOR_SPEED[state.speed];
     chartQ.draw(history, latest.t, windowS);
     chartT.draw(history, latest.t, windowS);
     chartP.draw(latest);
+    chartUw.draw(uaCurves, latest);
+    chartUa.draw(uaCurves, latest);
     updateTable(false);
   }
   drawCoil(realDt);
@@ -1034,6 +1190,10 @@ async function boot() {
     const mod = py.pyimport("fancoil_web");
     sim = mod.Sim(state.N, state.ss, state.Tai);
     meta = callSim("meta");
+    uaDefaults = { ...meta.ua };
+    state.ua = { ...uaDefaults };
+    uaCurves = callSim("ua_curves");
+    syncUA();
     snapshot();
     record(latest);
     $("overlay").hidden = true;

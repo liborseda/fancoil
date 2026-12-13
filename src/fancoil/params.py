@@ -64,6 +64,7 @@ class ExtendedAirUA:
       (at low air flow the air leaves at the body temperature, so the heat taken
       cannot exceed what the air can carry). The ratio UA / (cv_air * V) grows
       linearly from 1 at zero flow to its value at V_lo, where it meets the fit.
+      If the fit at V_lo is already below the capacity rate, that ratio is kept.
     - Free convection `natural` [W/K] adds at zero air flow and fades out
       linearly by V_lo, where the fit takes over.
 
@@ -89,9 +90,12 @@ class ExtendedAirUA:
             return self.fit(self.V_hi) * (v / self.V_hi) ** self.high_exponent
         if v >= self.V_lo:
             return self.fit(v)
-        c_a = self.cv_air * v
-        ratio_lo = self.fit(self.V_lo) / (self.cv_air * self.V_lo)
-        return c_a * (1.0 + (ratio_lo - 1.0) * v / self.V_lo)
+        ua_lo = self.fit(self.V_lo)
+        ratio_lo = ua_lo / (self.cv_air * self.V_lo)
+        if ratio_lo < 1.0:
+            # the fit is already below the air capacity rate: keep that ratio down to zero flow
+            return ua_lo * v / self.V_lo
+        return self.cv_air * v * (1.0 + (ratio_lo - 1.0) * v / self.V_lo)
 
     def free(self, flow: float) -> float:
         return self.natural * max(0.0, 1.0 - max(float(flow), 0.0) / self.V_lo)

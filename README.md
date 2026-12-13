@@ -66,6 +66,10 @@ The page lets you set inputs as clean steps (typed values, slider moves applied 
 release, fan-speed buttons), start from the exact steady state, see the temperature
 profile along the tube against the exact steady-state profile, and run a second
 model alongside (more or fewer parcels, correction off, or a finite-volume grid).
+The heat-transfer coefficients can be changed too: the water-side UA as a power law
+in water flow, the air-side UA as the published curve rescaled or as a power law,
+plus free convection with the fan off. Both UA curves are plotted against the
+published ones, with the current operating point marked.
 
 `web/` holds the page. `web/build_site.py` assembles it with the package sources
 into `_site/`, and the `Pages` workflow publishes that to GitHub Pages on every

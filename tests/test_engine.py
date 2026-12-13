@@ -226,3 +226,14 @@ def test_cell_averages_integrate_the_profile():
         else:
             assert w == pytest.approx(float(s.water_profile(a)))
     assert np.allclose(tb - 20.0, s.body_ratio * (tw - 20.0))
+
+
+@pytest.mark.parametrize("scale", [0.1, 0.3, 0.5, 1.0, 2.0, 4.0])
+def test_extended_air_ua_stays_monotone_when_scaled(scale):
+    raw = P.UA_ba.fit
+    fit = fc.PolynomialUA(tuple(scale * c for c in raw.coeffs))
+    ua = fc.ExtendedAirUA(fit, P.UA_ba.V_lo, P.UA_ba.V_hi, natural=10.0, cv_air=P.cv_air)
+    flows = np.concatenate((np.linspace(0, 249.5, 500), np.linspace(258, 1200, 500))) / 3600
+    vals = np.array([ua(f) for f in flows])
+    assert np.all(np.diff(vals) > 0)
+    assert ua(ua.V_lo * (1 - 1e-9)) == pytest.approx(ua(ua.V_lo), rel=1e-6)

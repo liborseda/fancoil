@@ -221,3 +221,15 @@ th { color: var(--text-secondary); font-weight: 500; }
 .readout { font-size: 13px; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
 .readout[hidden] { display: none; }
 .chart-wrap canvas.tall { height: 250px; }
+
+/* round 3: heat-transfer settings */
+.field label .sub, .field .label .sub { display: block; font-size: 12px; font-weight: 400; color: var(--text-secondary); }
+.field:has(label .sub) { align-items: center; }
+.segmented button:disabled { opacity: 0.5; }
+.ua-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 1100px) { .ua-grid { grid-template-columns: 1fr; } }
+.chart-head.sub-head { margin-top: 4px; flex-direction: column; align-items: flex-start; }
+.chart-head.sub-head h4 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.chart-wrap canvas.short { height: 190px; }
+.readout.inline { margin: 0; color: var(--text-secondary); }
+.legend i.band { height: 8px; width: 14px; border-top: none; border-radius: 2px; }

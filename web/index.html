@@ -62,6 +62,44 @@
       <p class="hint" id="rangeHint"></p>
     </section>
 
+    <section class="panel" id="uaPanel">
+      <h2>Heat transfer</h2>
+      <div class="field">
+        <label for="wbRefNum">Water → tube <span class="sub">UA at 100 kg/h</span></label>
+        <span class="num"><input type="number" id="wbRefNum" min="10" max="2000" step="1"><span class="unit">W/K</span></span>
+        <input type="range" id="wbRef" min="0" max="1000" step="1" aria-label="Water-to-tube UA at 100 kg/h, logarithmic">
+      </div>
+      <div class="field">
+        <label for="wbExpNum">Water exponent <span class="sub">UA grows as flow<sup>n</sup></span></label>
+        <span class="num"><input type="number" id="wbExpNum" min="0" max="1.2" step="0.01"><span class="unit"></span></span>
+        <input type="range" id="wbExp" min="0" max="1.2" step="0.01" aria-label="Water exponent">
+      </div>
+      <div class="field">
+        <label for="baRefNum">Tube → air <span class="sub">UA at 450 m³/h</span></label>
+        <span class="num"><input type="number" id="baRefNum" min="10" max="2000" step="1"><span class="unit">W/K</span></span>
+        <input type="range" id="baRef" min="0" max="1000" step="1" aria-label="Tube-to-air UA at 450 m³/h, logarithmic">
+      </div>
+      <div class="field">
+        <span class="label" id="baModeLabel">Air-side curve</span>
+        <div class="segmented small" role="radiogroup" aria-labelledby="baModeLabel" id="baMode">
+          <button type="button" role="radio" data-v="fit">Published fit</button>
+          <button type="button" role="radio" data-v="power">Power law</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="baExpNum">Air exponent <span class="sub" id="baExpSub">above 450 m³/h</span></label>
+        <span class="num"><input type="number" id="baExpNum" min="0.2" max="1.2" step="0.01"><span class="unit"></span></span>
+        <input type="range" id="baExp" min="0.2" max="1.2" step="0.01" aria-label="Air exponent">
+      </div>
+      <div class="field">
+        <label for="natNum">Free convection <span class="sub">fan off</span></label>
+        <span class="num"><input type="number" id="natNum" min="0" max="60" step="1"><span class="unit">W/K</span></span>
+        <input type="range" id="nat" min="0" max="60" step="1" aria-label="Free convection with the fan off, W/K">
+      </div>
+      <div class="buttons"><button type="button" id="uaReset">Published values</button></div>
+      <p class="hint" id="uaHint">Water-side UA is constant below 3 kg/h. Below 250 m³/h the air side is limited by what the air can carry. Both models use these values; temperatures carry over when you change them.</p>
+    </section>
+
     <section class="panel">
       <h2>Simulation</h2>
       <div class="field">
@@ -194,6 +232,35 @@
       </div>
     </figure>
 
+    <figure class="card chart-card">
+      <div class="chart-head">
+        <h3>Heat-transfer coefficients</h3>
+        <p class="readout inline" id="uaNow"></p>
+      </div>
+      <div class="ua-grid">
+        <div>
+          <div class="chart-head sub-head">
+            <h4>Water → tube, against water flow</h4>
+            <div class="legend" id="legendUw"></div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="chartUw" class="short" role="img" aria-label="Water-to-tube UA against water flow"></canvas>
+            <div class="tooltip" id="tipUw" hidden></div>
+          </div>
+        </div>
+        <div>
+          <div class="chart-head sub-head">
+            <h4>Tube → air, against air flow</h4>
+            <div class="legend" id="legendUa"></div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="chartUa" class="short" role="img" aria-label="Tube-to-air UA against air flow"></canvas>
+            <div class="tooltip" id="tipUa" hidden></div>
+          </div>
+        </div>
+      </div>
+    </figure>
+
     <details class="card table-card">
       <summary>Data table</summary>
       <div class="table-actions">
@@ -232,6 +299,7 @@
       <h3>Limits</h3>
       <p><strong>Dry coil only.</strong> When the coil is colder than the air's dew point, a real coil also condenses water. That latent heat isn't modelled yet, so cooling results are sensible heat only.</p>
       <p><strong>Air flow outside 250–450 m³/h</strong> uses an extension of the published heat-transfer fit: it is limited by what the air can carry at low flow, adds 10 W/K of free convection with the fan off, and grows as flow<sup>0.6</sup> above 450 m³/h. These are assumptions, not measurements.</p>
+      <p><strong>Heat-transfer settings</strong> replace the published coefficients with your own. The water side is a power law in water flow. The air side is either the published curve scaled to your value at 450 m³/h, or a power law. The model lumps the air side, so a large air-side UA at low air flow can push the air outlet past the water inlet temperature; the page warns when that happens at steady state.</p>
       <p><strong>Outlet temperature steps</strong> a little each time a parcel leaves the coil, because each parcel is well mixed. With the steady-state correction on, it also ripples slightly while the coil is far from steady state. Both shrink with more parcels.</p>
       <p>Water flow above about 150 kg/h is outside the range of the fitted data.</p>
     </div>
