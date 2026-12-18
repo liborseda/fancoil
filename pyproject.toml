@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "fancoil"
 version = "0.1.0.dev0"
-description = "Dynamic fan-coil heat exchanger simulation with the convection-oriented (moving parcel) model"
+description = "Dynamic simulation of fan coils, radiators and floor heating with the convection-oriented (moving parcel) model"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

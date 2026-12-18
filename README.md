@@ -1,8 +1,8 @@
 # fancoil
 
-Dynamic simulation of fan-coil (water-to-air) heat exchangers with the
-**convection-oriented heat exchanger model**: the water is a train of
-well-mixed parcels ("sausages") moving through a fixed mesh of tube-and-fin
+Dynamic simulation of water heat emitters (fan coils, panel radiators, floor
+heating) with the **convection-oriented heat exchanger model**: the water is a
+train of well-mixed parcels ("sausages") moving through a fixed mesh of body
 cells, so temperature fronts travel at the water velocity without numerical
 diffusion, even with a handful of parcels.
 
@@ -11,8 +11,10 @@ this package through Pyodide; no install needed.
 
 ![The browser simulator: hot water reaching a cold coil](web/screenshot.png)
 
-Status: early development. The dry-coil engine and the browser simulator work;
-wet coil (condensation) is planned.
+Status: early development. Working: the dry fan coil (with the browser
+simulator), panel radiators with the Korado RADIK catalogue, and floor-heating
+circuits, all on one core and checked against the Modelica Buildings Library.
+Planned: wet coil (condensation).
 
 ## Origin
 
@@ -60,6 +62,93 @@ res = fc.simulate(coil, t, m_w=100/3600, V_a=450/3600, T_wi=np.where(t < 100, 60
 print(res.Q[-1], res.T_wo[-1])
 ```
 
+## Package layout
+
+| Module | What it is |
+|---|---|
+| `fancoil.core` | The device-independent moving-parcel exchanger: water parcels over M body cells, each cell a small thermal network of K nodes, heat to S sinks, the exact steady state, layer discretisation. Depends on NumPy only and imports nothing else from the package, so it can become a package of its own. |
+| `fancoil.engine`, `params`, `steady`, `simulate` | The fan coil of the papers (`ParcelCoil`, `dostal2021_fcu`). |
+| `fancoil.radiator` | Panel radiators (`Radiator`, `RadiatorSpec`, `korado`). |
+| `fancoil.floor` | Floor-heating circuits (`FloorLoop`, `FloorSpec`, material, covering and pipe presets). |
+| `fancoil.reference` | A finite-volume fan-coil model for comparison. |
+| `fancoil.modelica` | Python ports of Modelica Buildings Library models and a reader for its reference results, for cross-checking. |
+
+## Radiators
+
+```python
+import fancoil as fc
+
+spec = fc.korado(22, 600, 1000)          # Korado RADIK VK 22/600/1000: Q_N 1679 W, n 1.3353
+rad = fc.Radiator(spec)
+st = rad.reset_steady(m_w=0.03, T_supply=55.0, T_air=20.0)
+step = rad.advance(60.0, m_w=0.03, T_supply=55.0, T_air=20.0)   # Q, Q_conv, Q_rad, T_return
+```
+
+The water runs through M strips of steel; each strip gives heat to the room
+air and to the mean radiant temperature with the EN 442 law applied locally,
+as in `RadiatorEN442_2` of the Modelica Buildings Library. The coefficient is
+calibrated so that the model gives the catalogue output at 75/65/20 °C; at
+other temperatures it stays within 2 % of the catalogue's EN 442 figures.
+
+`fc.korado(type, height, length, line=...)` covers all 53 product lines of
+Korado's RADIK output calculator (1505 type/height ratings, types 10 to 33;
+`fc.korado_lines()` lists them). The data, the nominal output per metre and
+the exponent *n*, were extracted from Korado's freely distributed calculator
+workbook with `dev/extract_korado.py` (the workbook itself is not in this
+repository); the vertical radiators have no output data there. Water content,
+steel mass and radiant fraction are not in the calculator: they are estimated
+from the panel construction and flagged in `spec.info["estimated"]`; pass the
+data-sheet values to override them, e.g. `fc.korado(22, 600, 1000,
+water_volume=5.8, mass=28.0)`.
+
+## Floor heating
+
+```python
+import fancoil as fc
+
+spec = fc.FloorSpec(
+    area=15.0,                     # m2 served by the circuit
+    pipe="PE-Xa 16x2",             # or fc.Pipe(name, d_out, wall, k)
+    spacing=0.15,                  # m
+    screed="cement screed",        # or "anhydrite screed", or fc.core.Material(...)
+    screed_thickness=0.065,        # m, the pipes lie at its bottom
+    covering="ceramic tiles",      # "none", "stone", "vinyl", "laminate", "engineered wood", "carpet", or layers
+    insulation="EPS",              # "XPS", "PIR", "mineral wool", or a Material
+    insulation_thickness=0.05,     # m
+)
+loop = fc.FloorLoop(spec)
+print(loop.steady_state(m_w=0.05, T_supply=35.0, T_air=20.0).Q / spec.area, "W/m2")
+```
+
+The pipe length defaults to area / spacing (`pipe_length` overrides it); a
+structure below the insulation (`below`) and the boundary under it (`R_below`,
+or a room below with `below_surface=True`) can be added. Water to pipe plane:
+convection in the pipe (laminar to turbulent), the pipe wall and the
+"fictitious" resistance of the active layer (ISO 11855 / TRNSYS Type 56). The
+layers are discretised as in the Modelica Buildings Library. The surface
+gives heat to the room with the EN 1264 base characteristic, split into a
+convective and a radiative part, or with free convection and radiation
+(`surface="detailed"`). Meander and spiral layouts give the same model: heat
+flow along the floor between neighbouring pipe runs is neglected.
+
+## Validation
+
+- `notebooks/01_dry_coil_validation.ipynb`: the fan coil against the
+  published results and a finite-volume model.
+- `notebooks/02_radiator_and_floor.ipynb`: radiators against the Korado
+  catalogue; the radiator and a heated slab against the Modelica Buildings
+  Library (Dymola reference results of `RadiatorEN442_2` and of
+  `RadiantSlabs.Examples.StepResponseFiniteDifference`): the slab's outlet
+  water within 0.02 K, heat to the room within 1.5 W of 152 W.
+- `tests/`: steady states as fixed points, energy balances, all catalogue
+  radiators, and the Modelica comparisons.
+
+The Modelica reference results in `validation/modelica_buildings/` are copies
+from the [Modelica Buildings Library](https://github.com/lbl-srg/modelica-buildings)
+(BSD-style licence, reproduced there). The radiator law, the active-layer
+resistance, the layer discretisation and the free-convection correlations
+follow that library.
+
 ## Browser simulator
 
 A bar above the coil starts, pauses and resets the run (to the coil at air
@@ -97,3 +186,6 @@ then open <http://localhost:8000>. Pyodide is loaded from cdn.jsdelivr.net.
 uv venv && uv pip install -e ".[dev]"
 pytest
 ```
+
+`dev/extract_korado.py` (needs `openpyxl`) rebuilds
+`src/fancoil/data/korado_radik.json` from Korado's calculator workbook.

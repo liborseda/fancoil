@@ -1574,6 +1574,7 @@ async function boot() {
     await Promise.all(manifest.files.map(async (f) => {
       const r = await fetch(`py/${f}`);
       if (!r.ok) throw new Error(`could not fetch py/${f} (${r.status})`);
+      py.FS.mkdirTree(`${root}/${f.split("/").slice(0, -1).join("/")}`);
       py.FS.writeFile(`${root}/${f}`, await r.text());
     }));
     py.runPython(`import sys\nif "${root}" not in sys.path: sys.path.insert(0, "${root}")`);

@@ -4,6 +4,7 @@
 
 The browser loads Pyodide from a CDN, then fetches py/manifest.json and writes
 the listed Python files into its virtual file system before importing fancoil.
+Package data (the radiator catalogue) is left out: the page does not use it.
 """
 
 import json
@@ -25,9 +26,13 @@ def build(out: Path) -> None:
     py = out / "py"
     (py / "fancoil").mkdir(parents=True)
     files = []
-    for src in sorted(PKG.glob("*.py")):
-        shutil.copy2(src, py / "fancoil" / src.name)
-        files.append(f"fancoil/{src.name}")
+    for src in sorted(PKG.rglob("*.py")):  # the package and its subpackages (core)
+        rel = src.relative_to(PKG).as_posix()
+        if "__pycache__" in rel:
+            continue
+        (py / "fancoil" / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, py / "fancoil" / rel)
+        files.append(f"fancoil/{rel}")
     shutil.copy2(WEB / "fancoil_web.py", py / "fancoil_web.py")
     files.append("fancoil_web.py")
     (py / "manifest.json").write_text(json.dumps({"files": files}, indent=1))
