@@ -1,8 +1,13 @@
-"""Glue between house.html and fancoil.building (runs inside Pyodide, in a web worker).
+"""The house page's interface to fancoil.building, in Python.
+
+The page itself runs house_engine.js, a JavaScript port of this module and of
+fancoil.building with the same functions; tests/test_house_engine.py runs both
+on the same house and compares them. This module is the reference.
 
 The page sends JSON text and gets JSON text back:
     load(spec)              -> zones, parameters, circuits, plan for drawing
     circuits(params)        -> derived pipe data (lengths, UA, ...), cheap
+    design(params, design)  -> design heat loss of every room (EN 12831, simplified), cheap
     run(params, scenario)   -> time series of every room, circuit and heat loss
 """
 
@@ -17,6 +22,7 @@ SPEC = None
 _cache = {"key": None, "b": None}
 DT = 600.0  # step [s]
 MAX_POINTS = 1500
+ZONE_OUT = ("air", "op", "floor", "wall_out", "wall_temp", "wall_int", "ceiling")
 
 
 def _r(a, d=2):
@@ -36,6 +42,9 @@ def load(spec_json: str) -> str:
         "circuits": [{"id": c["id"], "label": c.get("label", c["id"]), "zones": [s["zone"] for s in c["segments"]]}
                      for c in SPEC.get("circuits", [])],
         "plan": SPEC.get("plan", {}),
+        "openings": [{k: o.get(k) for k in ("id", "a", "b", "label", "width", "always_open")} for o in SPEC.get("openings", [])],
+        "design": SPEC.get("design", {}),
+        "wall_boundaries": sorted({w["to"] for w in SPEC.get("walls", []) if "to" in w and w.get("position", "wall") == "wall"}),
         "notes": SPEC.get("notes", []),
         "manifolds": SPEC.get("manifolds", {}),
     })
@@ -57,6 +66,15 @@ def circuits(params_json: str) -> str:
     } for c in b.circuits])
 
 
+def design(params_json: str, design_json: str) -> str:
+    b = Building(SPEC, json.loads(params_json))
+    d = json.loads(design_json)
+    zones = b.design_heat_loss(float(d.get("T_e", -15.0)), d.get("T_int", 20.0), d.get("T", {}))
+    area = b.envelope_area()
+    return json.dumps({"zones": {z: {k: round(v, 1) for k, v in q.items()} for z, q in zones.items()},
+                       "envelope": {z: round(a, 2) for z, a in area.items()}})
+
+
 def run(params_json: str, scenario_json: str) -> str:
     b = _building(params_json)
     s = json.loads(scenario_json)
@@ -76,7 +94,7 @@ def run(params_json: str, scenario_json: str) -> str:
     col = {k: i for i, k in enumerate(names)}
     zones = {}
     for z in b.zones:
-        zones[z] = {k: _r(Y[:, col[f"{z}.{k}"]]) for k in ("air", "op", "floor", "wall", "ceiling") if f"{z}.{k}" in col}
+        zones[z] = {k: _r(Y[:, col[f"{z}.{k}"]]) for k in ZONE_OUT if f"{z}.{k}" in col}
     circ = {c.id: {"Q": _r(Y[:, col[f"{c.id}.Q"]], 0), "T_return": _r(Y[:, col[f"{c.id}.T_return"]])} for c in b.circuits}
     loss_cols = [i for k, i in col.items() if k.startswith("loss.")]
     losses = {k[5:]: _r(Y[:, i], 0) for k, i in col.items() if k.startswith("loss.")}
@@ -86,10 +104,8 @@ def run(params_json: str, scenario_json: str) -> str:
     u_end = r["U"][-1]
     on_end = bool(r["heating"][-1])
     y_ss = b.outputs(b.steady(u_end, on_end), u_end, on_end)
-    ss = {z: {k: round(float(y_ss[col[f"{z}.{k}"]]), 2) for k in ("air", "floor", "wall") if f"{z}.{k}" in col}
+    ss = {z: {k: round(float(y_ss[col[f"{z}.{k}"]]), 2) for k in ZONE_OUT if f"{z}.{k}" in col}
           for z in b.zones}
-    u20 = b.u(T, 0.0)
-    _, Q20 = b.steady_air(u20, float(s.get("T_set", 20.0)), heating=False)
     return json.dumps({
         "t_h": _r(np.asarray(r["t_h"])[idx], 3),
         "heating": [bool(v) for v in np.asarray(r["heating"])[idx]],
@@ -102,7 +118,6 @@ def run(params_json: str, scenario_json: str) -> str:
         "losses": losses,
         "steady": {"zones": ss, "Q_floor": round(float(y_ss[col["Q_floor"]])),
                    "Q_loss": round(float(sum(y_ss[i] for i in loss_cols)))},
-        "need20": {z: round(float(q)) for z, q in zip(b.zones, Q20)},
         "states": b.n_states,
         "dt": DT * stride,
     })

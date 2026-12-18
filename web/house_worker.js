@@ -1,38 +1,17 @@
-// Runs Pyodide and fancoil off the main thread, so the page stays responsive while it computes.
-const PYODIDE_VERSION = "314.0.8";
-const PYODIDE_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
-let mod = null;
+// Runs the house model (house_engine.js) off the main thread, so the page stays responsive while it computes.
+import * as engine from "./house_engine.js";
 
-const progress = (text) => self.postMessage({ progress: text });
+const COMMANDS = new Set(["load", "circuits", "design", "run"]);
 
-async function boot() {
-  progress("Načítám Python…");
-  const { loadPyodide } = await import(PYODIDE_URL + "pyodide.mjs");
-  const py = await loadPyodide({ indexURL: PYODIDE_URL });
-  progress("Načítám NumPy…");
-  await py.loadPackage("numpy");
-  progress("Načítám fancoil…");
-  const base = new URL(".", self.location.href);
-  const r = await fetch(new URL("py/bundle.json", base));
-  if (!r.ok) throw new Error(`nelze stáhnout py/bundle.json (${r.status})`);
-  const { files } = await r.json();
-  const root = "/home/pyodide/fcweb";
-  for (const [f, text] of Object.entries(files)) {
-    py.FS.mkdirTree(`${root}/${f.split("/").slice(0, -1).join("/")}`);
-    py.FS.writeFile(`${root}/${f}`, text);
-  }
-  py.runPython(`import sys\nif "${root}" not in sys.path: sys.path.insert(0, "${root}")`);
-  mod = py.pyimport("house_web");
-}
-
-let booting = null;
-self.onmessage = async (e) => {
+self.onmessage = (e) => {
   const { id, cmd, args } = e.data;
   try {
-    if (!booting) booting = boot();
-    await booting;
     const t0 = performance.now();
-    const out = cmd === "boot" ? "null" : mod[cmd](...(args || []));
+    let out = "null";
+    if (cmd !== "boot") {
+      if (!COMMANDS.has(cmd)) throw new Error(`unknown command: ${cmd}`);
+      out = engine[cmd](...(args || []));
+    }
     self.postMessage({ id, ok: true, data: out, ms: performance.now() - t0 });
   } catch (err) {
     self.postMessage({ id, ok: false, error: String((err && err.message) || err) });

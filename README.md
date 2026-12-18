@@ -165,11 +165,15 @@ within about 0.1 K (`tests/test_building.py`). One isothermal slab per room
 `web/house.html` is a Czech page for it: scenario (outdoor and initial
 temperatures, when the heating starts, supply temperature and ramp, flows per
 circuit), the house parameters, floor plans coloured by air, floor, wall or
-ceiling temperature over time, charts per room, and the heat balance. It is
-not on the public site, since a house description is private:
-`python web/build_site.py --house DIR house.json` writes it with the house
-into DIR, to host where only its owner can open it (without house.json the
-page asks for the file and keeps it in the browser).
+ceiling temperature over time, charts per room, clickable doors, and the
+design heat loss of every room (EN 12831, simplified: `design_heat_loss`,
+with ventilation and a thermal-bridge surcharge). The page computes in
+JavaScript, with `web/house_engine.js`, a port of `fancoil.building` that
+`tests/test_house_engine.py` checks against the Python (needs node), so it
+loads nothing from other sites. It is not on the public site, since a house
+description is private: `python web/build_site.py --house DIR house.json`
+writes it with the house into DIR, to host where only its owner can open it
+(without house.json the page asks for the file and keeps it in the browser).
 
 ## Validation
 

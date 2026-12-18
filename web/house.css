@@ -1,7 +1,7 @@
 /* house.html: additions to style.css */
-.viz-root { --series-3: #00b894; }
-@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) .viz-root { --series-3: #00a888; } }
-:root[data-theme="dark"] .viz-root { --series-3: #00a888; }
+.viz-root { --series-3: #00b894; --series-4: #f2a600; --series-5: #ee7fac; }
+@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) .viz-root { --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b; } }
+:root[data-theme="dark"] .viz-root { --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b; }
 .layout { grid-template-columns: 320px minmax(0, 1fr); }
 @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
 .stage { position: relative; }
@@ -94,3 +94,26 @@ td.muted { color: var(--text-secondary); }
 .about-card ul { padding-left: 18px; margin: 0 0 8px; }
 .about-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
 @media (max-width: 1000px) { .about-grid { grid-template-columns: 1fr; } }
+
+.fhead { font-size: 13px; color: var(--text-secondary); margin: 4px 0 6px; }
+.plan-card .segmented { flex-wrap: wrap; }
+.plan svg .door { cursor: pointer; outline: none; }
+.plan svg .door-gap { fill: transparent; }
+.plan svg .door-leaf { fill: transparent; }
+.plan svg .door-hit { fill: transparent; }
+.plan svg .door.closed .door-gap { fill: var(--surface-1); }
+.plan svg .door.closed .door-leaf { fill: var(--text-primary); }
+.plan svg .door:not(.closed) .door-gap { stroke: var(--text-secondary); stroke-width: 0.015; stroke-dasharray: 0.05 0.05; }
+.plan svg .door:hover .door-hit, .plan svg .door:focus-visible .door-hit { fill: color-mix(in srgb, var(--accent) 22%, transparent); }
+.doorbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; font-size: 13px; color: var(--text-secondary); }
+.doorbar button { font-size: 13px; padding: 3px 10px; }
+.tooltip .tt-row.tt-plain { grid-template-columns: auto 1fr; }
+.design-top { display: flex; flex-wrap: wrap; gap: 12px 32px; align-items: flex-start; margin: 4px 0 10px; }
+.design-inputs { flex: 0 1 300px; }
+.design-inputs .hint { margin: 4px 0 0; }
+.design-total { flex: 1 1 260px; }
+.design-value { font-size: 40px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.design-rooms { margin-top: 10px; }
+.design-rooms summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+#designTable td:first-child, #designTable th:first-child { text-align: left; }
+#designTable input { width: 56px; }

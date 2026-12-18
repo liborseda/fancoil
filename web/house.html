@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tepelný model domu · fancoil</title>
+<meta name="claude:search" content="Simulace vytápění domu podlahovým topením po místnostech, počítaná v prohlížeči. Zadává se počasí, teplota vody, průtok, rozteč a průměr trubek, skladby podlah a zdí; dveře v půdorysu jde otevřít a zavřít. Ukazuje obarvený půdorys obou pater v čase, grafy teplot vzduchu, podlahy a zdí a tepelnou ztrátu podle ČSN EN 12831.">
 <meta name="description" content="Simulace natápění domu podlahovým topením v prohlížeči: teplota vzduchu, podlahy a zdí po místnostech.">
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="house.css">
@@ -13,7 +14,7 @@
 <header class="top">
   <div class="title">
     <h1>Tepelný model domu</h1>
-    <p class="subtitle" id="houseName">Natápění podlahovkou, místnost po místnosti. Výpočet běží v prohlížeči (Python, balík fancoil).</p>
+    <p class="subtitle" id="houseName">Natápění podlahovkou, místnost po místnosti. Výpočet běží přímo v prohlížeči (přepis balíku fancoil).</p>
   </div>
   <nav class="links">
     <a href="#jak">Jak to počítá</a>
@@ -65,29 +66,25 @@
   </aside>
 
   <section class="stage" aria-live="polite">
-    <div class="overlay-page" id="overlay"><div class="overlay-box"><span class="spinner"></span><span id="loadText">Načítám Python…</span></div></div>
+    <div class="overlay-page" id="overlay"><div class="overlay-box"><span class="spinner"></span><span id="loadText">Načítám výpočet…</span></div></div>
 
     <div class="tiles" id="tiles">
       <div class="tile hero"><div class="tile-label" id="tileT_label">Vzduch v obytných místnostech</div><div class="tile-value" id="tileT">–</div><div class="tile-sub" id="tileT_sub">&nbsp;</div></div>
       <div class="tile"><div class="tile-label">Výkon podlahovky</div><div class="tile-value" id="tileQ">–</div><div class="tile-sub" id="tileQ_sub">&nbsp;</div></div>
       <div class="tile"><div class="tile-label">Dodané teplo od začátku</div><div class="tile-value" id="tileE">–</div><div class="tile-sub" id="tileE_sub">&nbsp;</div></div>
-      <div class="tile"><div class="tile-label">Ztráta při 20 °C uvnitř</div><div class="tile-value" id="tileL">–</div><div class="tile-sub" id="tileL_sub">&nbsp;</div></div>
+      <div class="tile"><div class="tile-label" id="tileL_label">Tepelná ztráta</div><div class="tile-value" id="tileL">–</div><div class="tile-sub" id="tileL_sub">&nbsp;</div></div>
     </div>
 
     <figure class="card plan-card">
       <div class="chart-head">
         <h3>Půdorys</h3>
-        <div class="segmented small" role="radiogroup" aria-label="Co ukazovat" id="qtySeg">
-          <button type="button" role="radio" aria-checked="true" data-q="air">Vzduch</button>
-          <button type="button" role="radio" aria-checked="false" data-q="floor">Podlaha</button>
-          <button type="button" role="radio" aria-checked="false" data-q="wall">Obvodová zeď</button>
-          <button type="button" role="radio" aria-checked="false" data-q="ceiling">Strop</button>
-        </div>
+        <div class="segmented small" role="radiogroup" aria-label="Co ukazovat" id="qtySeg"></div>
       </div>
       <div class="plans">
         <div class="plan"><div class="plan-title">Přízemí</div><svg id="plan_ground" role="img" aria-label="Půdorys přízemí obarvený podle teploty"></svg></div>
         <div class="plan"><div class="plan-title">Patro</div><svg id="plan_upper" role="img" aria-label="Půdorys patra obarvený podle teploty"></svg></div>
       </div>
+      <div class="doorbar"><span id="doorCount"></span><button type="button" id="doorsOpenAll">Otevřít všechny</button><button type="button" id="doorsCloseAll">Zavřít všechny</button></div>
       <div class="timebar">
         <button type="button" id="playBtn" class="play" aria-label="Přehrát">▶</button>
         <input type="range" id="timeSlider" min="0" max="0" value="0" aria-label="Čas">
@@ -95,7 +92,7 @@
       </div>
       <figcaption>
         <div class="legend-scale"><span class="legend-title">°C</span><canvas id="scale" aria-hidden="true"></canvas><div class="scale-ticks" id="scaleTicks"></div></div>
-        <p class="caption-text">Klepni na místnost: grafy níže ukážou ji. Sever je nahoře, ulice nahoře, zahrada dole, průjezd vpravo.</p>
+        <p class="caption-text" id="planCaption">Klepni na místnost: grafy níže ukážou ji.</p>
       </figcaption>
       <div class="tooltip" id="planTip" hidden></div>
     </figure>
@@ -114,13 +111,28 @@
     <figure class="card table-card">
       <div class="chart-head"><h3>Místnosti</h3><span class="hint inline" id="roomsWhen"></span></div>
       <div class="table-scroll"><table id="roomsTable"></table></div>
-      <p class="hint">„Ustáleně“: kam by teploty došly, kdyby topení běželo pořád se stejnými vstupy. „Na 20 °C“: výkon, který místnost potřebuje, aby v ní bylo 20 °C, když je ve všech ostatních také 20 °C.</p>
+      <p class="hint">Teploty povrchů jsou průměry přes plochu: zdi ven, zdi k temperovanému prostoru (soused) a vnitřní zdi k ostatním místnostem jsou v modelu zvlášť, každá s vlastní tepelnou kapacitou. „Ustáleně“: kam by teploty došly, kdyby topení běželo pořád se stejnými vstupy.</p>
     </figure>
 
     <figure class="card table-card">
       <div class="chart-head"><h3>Okruhy podlahovky</h3><span class="hint inline" id="circWhen"></span></div>
       <div class="table-scroll"><table id="circTable"></table></div>
       <p class="hint">Délka v podlaze = plocha / rozteč. Přívody k rozdělovači jsou odhad (model/thermal.yaml) a do tepla se nepočítají. Průtok jednotlivých okruhů jde přepsat přímo v tabulce.</p>
+    </figure>
+
+    <figure class="card table-card" id="designCard">
+      <div class="chart-head"><h3>Tepelná ztráta domu</h3><span class="hint inline">návrhová, ustálený stav, ČSN EN 12831 zjednodušeně</span></div>
+      <div class="design-top">
+        <div class="design-inputs">
+          <div class="frow"><label for="d_Te">Venku</label><span class="num"><input type="number" id="d_Te" step="1" value="-15"><span class="unit">°C</span></span></div>
+          <div class="frow"><label for="d_Tint">Uvnitř<span class="sub">po místnostech v tabulce</span></label><span class="num"><input type="number" id="d_Tint" step="1" value="20"><span class="unit">°C</span></span></div>
+          <p class="hint">Temperované prostory mají teplotu ze scénáře. Výměna vzduchu je v parametrech „Vzduch“, přirážka na tepelné mosty v „Obálka“.</p>
+        </div>
+        <div class="design-total"><div class="design-value" id="dTotal">–</div><div class="tile-sub" id="dSplit"></div></div>
+      </div>
+      <div id="designBars" class="bars"></div>
+      <details class="design-rooms"><summary>Po místnostech</summary><div class="table-scroll"><table id="designTable"></table></div></details>
+      <p class="hint">Prostup: U · A · (uvnitř − venku nebo temperovaný prostor) pro každou zeď, okno, střechu a podlahu, s odpory při povrchu podle ČSN EN ISO 6946. Větrání: n · V · ρc · (uvnitř − venku). Teplo mezi místnostmi se počítá, jen když mají různou teplotu.</p>
     </figure>
 
     <figure class="card table-card">
@@ -135,15 +147,16 @@
           <h3>Zjednodušení</h3>
           <ul>
             <li>Každá místnost je jedna zóna: jeden uzel vzduchu a jeden „radiační“ uzel, přes který si sálají povrchy.</li>
-            <li>Stěny, střecha, podlahy a stropy jsou vrstvy (omítka, cihla, anhydrit, izolace…) rozdělené na několik uzlů s tepelnou kapacitou.</li>
+            <li>Stěny, střecha, podlahy a stropy jsou vrstvy (omítka, cihla, anhydrit, izolace…) rozdělené na několik uzlů s tepelnou kapacitou. Zvlášť jsou zdi ven, zdi k temperovaným prostorům (soused, sklep a zemina mají stálou teplotu) a vnitřní zdi mezi místnostmi, které akumulují teplo z obou stran.</li>
             <li>Součinitele přestupu tepla jsou stálé (ČSN EN ISO 6946; vytápěná podlaha podle ČSN EN 1264).</li>
             <li>Okruh podlahovky vede místnostmi za sebou; v každé předá voda teplo jako výměník s účinností ε = 1 − e<sup>−UA/ṁc</sup>. Doba oběhu vody (minuty) se zanedbává, deska se ohřívá hodiny.</li>
-            <li>Otevřené dveře přenáší vzduch (linearizovaně), schodiště spojuje patra.</li>
+            <li>Otevřené dveře přenáší vzduch (linearizovaně), zavřené jen vedou teplo; schodiště spojuje patra. Dveře se dají otevřít a zavřít klepnutím v půdorysu, platí to pro celou simulaci.</li>
           </ul>
         </div>
         <div>
           <h3>Proč je to rychlé</h3>
-          <p>Při stálém průtoku je celý dům lineární soustava rovnic. Stav (asi 500 teplot) se posouvá o krok 10 minut přesně: jednou se spočítá maticová exponenciála a každý krok je pak jen násobení maticí. Týden simulace tak trvá zlomek sekundy.</p>
+          <p>Při stálém průtoku je celý dům lineární soustava rovnic. Stav (asi 500 teplot) se posouvá o krok 10 minut přesně: jednou se spočítá maticová exponenciála a každý krok je pak jen násobení maticí. Týden simulace tak trvá zlomek sekundy; nejdéle trvá ta exponenciála po změně parametrů nebo dveří (asi sekunda).</p>
+          <p>Počítá to JavaScript přímo ve stránce, přepis modelu <code>fancoil.building</code> z Pythonu; test v balíku hlídá, že obě verze dávají stejná čísla.</p>
           <h3>Ověření</h3>
           <p>Jedna deska s okruhem se od podrobného modelu s pohyblivými částicemi vody (<code>FloorLoop</code>, ověřený proti Modelica Buildings) liší v předaném teple o 0,1 % (deska na 10 pruhů) nebo o 1,5 % (3 pruhy, volba „meandr“), v teplotě povrchu při náběhu zhruba o 0,1 K. Pokládka „šnek“ počítá desku místnosti jako stejně teplou a dává asi o 10 % méně tepla.</p>
         </div>
@@ -153,7 +166,7 @@
             <li>Sluníčko a vnitřní zisky (lidé, spotřebiče), kromě kamen a přímotopu.</li>
             <li>Vysychání anhydritu a omítek: odpaření vody spotřebuje hodně tepla navíc.</li>
             <li>Regulace: voda teče pořád, termostaty nezavírají.</li>
-            <li>Výkon kotle (20 kW) není omezený.</li>
+            <li>Výkon zdroje tepla není omezený.</li>
           </ul>
         </div>
       </div>
@@ -162,7 +175,7 @@
     </section>
   </section>
 </main>
-<footer class="foot">Model: <code>fancoil.building</code>. Popis domu: <code>tools/thermal_export.py</code> z <code>model/house.yaml</code> a <code>model/thermal.yaml</code>.</footer>
+<footer class="foot">Model: <code>fancoil.building</code> (ve stránce jeho přepis <code>house_engine.js</code>). Popis domu: <code>tools/thermal_export.py</code> z <code>model/house.yaml</code> a <code>model/thermal.yaml</code>.</footer>
 </div>
 <script type="module" src="house.js"></script>
 </body>

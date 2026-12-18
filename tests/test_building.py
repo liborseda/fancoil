@@ -148,3 +148,65 @@ def test_warm_up_against_floorloop():
         x = Phi @ x + Gam @ u
         if k % 60 == 0:
             assert b.outputs(x, u, True)[i_f] == pytest.approx(fl.T_surface.mean(), abs=0.12)
+
+
+def test_design_heat_loss_by_hand():
+    """One room, one wall, one window, a floor on the ground: U A dT plus ventilation."""
+    spec = {
+        "zones": [{"id": "a", "volume": 50.0}],
+        "boundaries": [{"id": "outdoor", "R_s": 0.04}, {"id": "ground", "R_s": 0.0, "default": 8.0}],
+        "materials": {"my brick": {"k": 0.8, "rho": 1700.0, "c": 900.0}},
+        "constructions": {"ext": [["my brick", 0.45]]},
+        "walls": [{"zone": "a", "construction": "ext", "area": 20.0, "to": "outdoor"}],
+        "windows": [{"zone": "a", "area": 2.0, "U": 1.0}],
+        "floors": [{"zone": "a", "area": 16.0, "covering": "none", "insulation": ["EPS", 0.1], "to": "ground"}],
+    }
+    b = Building(spec, {"air_change": 0.5, "dU_tb": 0.1, "screed_thickness": 0.06})
+    d = b.design_heat_loss(-15.0, 20.0)["a"]
+    U_wall = 1.0 / (1.0 / (2.5 + H_RAD) + 0.45 / 0.8 + 0.04)
+    assert d["ext"] == pytest.approx(U_wall * 20.0 * 35.0, rel=1e-9)
+    assert d["window"] == pytest.approx(2.0 * 35.0)
+    assert d["thermal_bridge"] == pytest.approx(0.1 * 22.0 * 35.0)
+    assert d["ventilation"] == pytest.approx(1.2 * 1006.0 * 0.5 * 50.0 / 3600.0 * 35.0)
+    r_floor = 1.0 / (0.7 + H_RAD) + 0.06 / 1.2 + 0.1 / 0.035  # anhydrite screed and EPS from the presets
+    assert d["floor_ground"] == pytest.approx(16.0 * 12.0 / r_floor, rel=0.02)
+    # the dynamic model with the same surcharge: the heat to hold 20 degC equals its losses
+    u = b.u({"outdoor": -15.0}, 0.0)
+    x, Q = b.steady_air(u, 20.0)
+    y = dict(zip(b.output_names, b.outputs(x, u, False)))
+    assert y["loss.thermal_bridge"] == pytest.approx(0.1 * 22.0 * 35.0)
+    assert Q.sum() == pytest.approx(sum(v for k, v in y.items() if k.startswith("loss.")), rel=1e-9)
+
+
+def test_doors_and_rooms_at_different_temperatures():
+    spec = two_rooms(openings=[{"id": "d1", "a": "a", "b": "b", "width": 0.8, "height": 1.97}])
+    T_int = {"a": 20.0, "b": 24.0}
+    rooms = {}
+    for state in (True, False):
+        d = Building(spec, {"doors": {"d1": state}}).design_heat_loss(-15.0, T_int, T_B)
+        assert d["a"]["rooms"] == pytest.approx(-d["b"]["rooms"])  # what one room gives, the other gets
+        rooms[state] = d["b"]["rooms"]
+    assert rooms[True] > rooms[False] > 0
+    # the open door couples the air of the two rooms in the dynamic model too
+    K = {}
+    for state in (True, False):
+        b = Building(spec, {"doors": {"d1": state}})
+        A = b.off["red"].A
+        ia, ib = b.off["air"]
+        K[state] = A[ia, ib]
+    assert K[True] > K[False] > 0
+    # a passage without a door cannot be closed
+    spec["openings"][0]["always_open"] = True
+    assert Building(spec, {"doors": {"d1": False}}).door_open(spec["openings"][0])
+
+
+def test_wall_surfaces_by_kind():
+    b = Building(two_rooms())
+    names = set(b.output_names)
+    assert {"a.wall_out", "a.wall_int", "b.wall_temp", "b.wall_int", "a.wall", "b.wall"} <= names
+    assert "a.wall_temp" not in names and "b.wall_out" not in names  # b has a party wall and a roof only
+    u = b.u(T_B, 0.0)
+    x, _ = b.steady_air(u, 20.0)
+    y = dict(zip(b.output_names, b.outputs(x, u, False)))
+    assert y["a.wall_out"] < y["b.wall_temp"] < 20.0  # outdoors 0 degC, neighbour 10 degC
+    assert y["b.wall"] == y["b.wall_temp"]

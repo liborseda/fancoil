@@ -1,4 +1,4 @@
-// Tepelný model domu: page logic. The computation runs in house_worker.js (Pyodide + fancoil.building).
+// Tepelný model domu: page logic. The computation runs in house_worker.js (house_engine.js, a JavaScript port of fancoil.building).
 const $ = (id) => document.getElementById(id);
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif";
@@ -20,6 +20,11 @@ function fmtTime(t) {
   return `${h} h · ${d} d${r ? ` ${r} h` : ""}`;
 }
 
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// surfaces a room can show: [key, label]
+const QTY = [["air", "Vzduch"], ["floor", "Podlaha"], ["wall_out", "Zeď ven"], ["wall_temp", "Zeď k temperovanému"],
+  ["wall_int", "Vnitřní zeď"], ["ceiling", "Strop"]];
+
 // ------------------------------------------------------------------ theme and colours
 const theme = {};
 const toLin = (c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
@@ -38,7 +43,7 @@ function oklabToRgb([L, a, b]) {
 }
 function readTheme() {
   const cs = getComputedStyle(document.querySelector(".viz-root"));
-  for (const k of ["surface-1", "page", "text-primary", "text-secondary", "grid", "axis", "series-1", "series-2", "series-3", "series-4", "context", "accent"]) {
+  for (const k of ["surface-1", "page", "text-primary", "text-secondary", "grid", "axis", "series-1", "series-2", "series-3", "series-4", "series-5", "context", "accent"]) {
     theme[k] = cs.getPropertyValue(`--${k}`).trim() || "#888";
   }
   theme.scale = cs.getPropertyValue("--temp-scale").split(",").map((s) => rgbToOklab(hexToRgb(s)));
@@ -74,6 +79,7 @@ function call(cmd, ...args) {
 const S = {
   info: null, specText: null, params: {}, defaults: {}, flows: {}, scen: {}, result: null, circuits: null,
   zone: "living-kitchen", q: "air", idx: 0, busy: false, again: false, timer: null, playing: false,
+  design: null, Te: -15, TintAll: 20, Tint: {},
 };
 const EXTRA_PARAMS = {
   strips: { value: 1, label: "Pokládka trubek", group: "Výpočet", options: [[1, "šnek (bifilární spirála)"], [3, "meandr (had), pomalejší"]],
@@ -86,12 +92,20 @@ const SCEN_IDS = ["T_out", "T_out_amp", "T_init", "init", "t_on", "days", "T_sup
 const LOSS_NAMES = {
   ext_wall: "Obvodové zdi", party_wall: "Společná zeď se sousedem", roof: "Střecha", window: "Okna", door: "Vchodové dveře",
   ventilation: "Větrání a infiltrace", floor_ground: "Podlaha do zeminy", floor_cellar: "Podlaha do sklepa",
+  thermal_bridge: "Tepelné mosty", rooms: "Do jinak teplých místností",
 };
+let SAVED = null; // what the page had before: from claude.hot (a republish) or localStorage
 
+// only what differs from the house's defaults is kept, so that new defaults of the house come through
+const changedParams = () => Object.fromEntries(Object.entries(S.params).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(S.defaults[k])));
+const snapshot = () => (S.info ? { params: changedParams(), flows: S.flows, scen: readScenario(), zone: S.zone, q: S.q, Te: S.Te, TintAll: S.TintAll, Tint: S.Tint } : {});
 function save() {
-  try { localStorage.setItem(LS, JSON.stringify({ params: S.params, flows: S.flows, scen: readScenario(), zone: S.zone, q: S.q })); } catch { /* private mode */ }
+  try { localStorage.setItem(LS, JSON.stringify(snapshot())); } catch { /* private mode */ }
 }
-function loadSaved() { try { return JSON.parse(localStorage.getItem(LS) || "null"); } catch { return null; } }
+function loadSaved() {
+  if (SAVED) return SAVED;
+  try { return JSON.parse(localStorage.getItem(LS) || "null"); } catch { return null; }
+}
 
 // ------------------------------------------------------------------ building the controls
 function numField(id, label, value, unit, step, opts = {}) {
@@ -133,6 +147,9 @@ const roundTo = (v, step) => { const d = Math.max(0, -Math.floor(Math.log10(step
 function buildScenario(saved) {
   const bf = $("boundaryFields");
   bf.replaceChildren();
+  if (S.info.boundaries.some((b) => b.id !== "outdoor")) {
+    bf.append(Object.assign(document.createElement("div"), { className: "fhead", textContent: "Temperované prostory (stálá teplota)" }));
+  }
   for (const b of S.info.boundaries) {
     if (b.id === "outdoor") continue;
     const { row, inp } = numField(`b_${b.id}`, b.label, saved?.T?.[b.id] ?? b.default, "°C", 1);
@@ -196,7 +213,10 @@ function buildParams() {
         l.htmlFor = `p_${k}`;
         l.textContent = p.label;
         const cb = Object.assign(document.createElement("input"), { type: "checkbox", id: `p_${k}`, checked: !!S.params[k] });
-        cb.addEventListener("change", () => { S.params[k] = cb.checked; markChanged(box, k); paramsChanged(); });
+        cb.addEventListener("change", () => {
+          if (k === "doors_open") { setAllDoors(cb.checked); markChanged(box, k); return; }
+          S.params[k] = cb.checked; markChanged(box, k); paramsChanged();
+        });
         row.append(l, cb);
       } else if (typeof p.value === "number") {
         const sc = p.scale || 1;
@@ -244,11 +264,22 @@ function setStatus(state, text) {
   st.dataset.state = state;
   st.querySelector("span").textContent = text;
 }
-function changed() { save(); schedule(); }
+function changed() { save(); refreshDesign(); schedule(); }
 async function paramsChanged() {
   save();
   try { S.circuits = await call("circuits", JSON.stringify(paramsForRun())); renderCircuits(); } catch (e) { console.error(e); }
+  refreshDesign();
   schedule();
+}
+async function refreshDesign() {
+  const T = {};
+  for (const b of S.info.boundaries) if (b.id !== "outdoor") T[b.id] = parseFloat($(`b_${b.id}`).value);
+  const T_int = Object.fromEntries(S.info.zones.map((z) => [z.id, S.Tint[z.id] ?? S.TintAll]));
+  try {
+    S.design = await call("design", JSON.stringify(paramsForRun()), JSON.stringify({ T_e: S.Te, T_int, T }));
+    renderDesign();
+    if (S.result) renderTiles();
+  } catch (e) { console.error(e); }
 }
 function schedule() {
   clearTimeout(S.timer);
@@ -295,23 +326,27 @@ function zoneValue(z, q, i) {
 }
 function buildPlans() {
   const plan = S.info.plan || {};
-  const W = 8.15, H = 9.74, M = 0.35;
+  const ns = "http://www.w3.org/2000/svg";
+  const M = 0.35;
+  const doorById = Object.fromEntries(S.info.openings.map((o) => [o.id, o]));
   for (const level of ["ground", "upper"]) {
     const svg = $(`plan_${level}`);
     svg.replaceChildren();
+    const zs = S.info.zones.filter((zz) => zz.level === level);
+    let [x0, y0, x1, y1] = plan.extent?.[level] || [Infinity, Infinity, -Infinity, -Infinity];
+    if (!plan.extent?.[level]) for (const z of zs) for (const b of z.plan) { x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]); }
+    const W = x1 - x0, H = y1 - y0;
     svg.setAttribute("viewBox", `${-M} ${-M} ${W + 2 * M} ${H + 2 * M}`);
-    const ns = "http://www.w3.org/2000/svg";
-    const X = (x) => W - x, Y = (y) => H - y; // east (x = 0) on the right, north up
-    const rect = (b, cls) => {
-      const r = document.createElementNS(ns, "rect");
-      r.setAttribute("x", X(b[2]));
-      r.setAttribute("y", Y(b[3]));
-      r.setAttribute("width", b[2] - b[0]);
-      r.setAttribute("height", b[3] - b[1]);
-      r.setAttribute("class", cls);
-      return r;
+    const X = (x) => (plan.flip_x ? x1 - x : x - x0), Y = (y) => y1 - y; // y up
+    const el = (tag, attrs, cls) => {
+      const e = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+      if (cls) e.setAttribute("class", cls);
+      return e;
     };
-    for (const z of S.info.zones.filter((zz) => zz.level === level)) {
+    const rect = (b, cls, pad = 0) => el("rect", {
+      x: Math.min(X(b[0]), X(b[2])) - pad, y: Y(b[3]) - pad, width: b[2] - b[0] + 2 * pad, height: b[3] - b[1] + 2 * pad }, cls);
+    for (const z of zs) {
       for (const b of z.plan) {
         const r = rect(b, "room");
         r.dataset.zone = z.id;
@@ -321,44 +356,92 @@ function buildPlans() {
         svg.append(r);
       }
     }
+    const doors = [];
     for (const w of plan[level] || []) {
       const b = w.box;
       if (w.open === "window" || (w.open === "door" && w.ext)) svg.append(rect(b, "win"));
-      else if (w.open === "door") continue; // interior doorway: leave the gap
+      else if (w.open === "door" && w.door && doorById[w.door]) doors.push(w);
+      else if (w.open === "door") continue; // a doorway we know nothing about: leave the gap
       else svg.append(rect(b, w.ext ? "wall ext" : "wall"));
     }
-    for (const z of S.info.zones.filter((zz) => zz.level === level)) {
+    for (const w of doors) { // a door: a leaf across the gap when closed; a larger target to click
+      const b = w.box, o = doorById[w.door];
+      const g = el("g", { tabindex: "0", role: "button" }, "door");
+      g.dataset.door = o.id;
+      const along = b[2] - b[0] > b[3] - b[1]; // the gap runs along x
+      const t = 0.06;
+      const leaf = along
+        ? [b[0], (b[1] + b[3]) / 2 - t / 2, b[2], (b[1] + b[3]) / 2 + t / 2]
+        : [(b[0] + b[2]) / 2 - t / 2, b[1], (b[0] + b[2]) / 2 + t / 2, b[3]];
+      g.append(rect(b, "door-gap"), rect(leaf, "door-leaf"), rect(b, "door-hit", 0.18));
+      const toggle = () => toggleDoor(o.id);
+      g.addEventListener("click", toggle);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      g.addEventListener("pointermove", (e) => doorTip(e, o));
+      g.addEventListener("pointerleave", () => { $("planTip").hidden = true; });
+      svg.append(g);
+    }
+    for (const z of zs) {
       const big = z.plan.reduce((a, b) => ((b[2] - b[0]) * (b[3] - b[1]) > (a[2] - a[0]) * (a[3] - a[1]) ? b : a));
-      const cx = X((big[0] + big[2]) / 2), cy = Y((big[1] + big[3]) / 2);
+      const cx = (X(big[0]) + X(big[2])) / 2, cy = Y((big[1] + big[3]) / 2);
       const small = Math.min(big[2] - big[0], big[3] - big[1]) < 1.0;
-      const t1 = document.createElementNS(ns, "text");
-      t1.setAttribute("x", cx);
-      t1.setAttribute("y", cy - (small ? 0.02 : 0.08));
-      t1.setAttribute("class", "lbl-num");
+      const t1 = el("text", { x: cx, y: cy - (small ? 0.02 : 0.08) }, "lbl-num");
       t1.textContent = z.num;
-      const t2 = document.createElementNS(ns, "text");
-      t2.setAttribute("x", cx);
-      t2.setAttribute("y", cy + (small ? 0.3 : 0.3));
-      t2.setAttribute("class", "lbl-val");
+      const t2 = el("text", { x: cx, y: cy + 0.3 }, "lbl-val");
       t2.dataset.zone = z.id;
       t1.dataset.zone = z.id;
       svg.append(t1, t2);
     }
-    const c = document.createElementNS(ns, "text");
-    c.setAttribute("x", W / 2);
-    c.setAttribute("y", -0.08);
-    c.setAttribute("class", "compass");
-    c.textContent = "sever · ulice";
-    const c2 = document.createElementNS(ns, "text");
-    c2.setAttribute("x", W / 2);
-    c2.setAttribute("y", H + 0.3);
-    c2.setAttribute("class", "compass");
-    c2.textContent = "jih · zahrada";
-    svg.append(c, c2);
+    const lab = plan.labels || {};
+    if (lab.top) { const c = el("text", { x: W / 2, y: -0.08 }, "compass"); c.textContent = lab.top; svg.append(c); }
+    if (lab.bottom) { const c = el("text", { x: W / 2, y: H + 0.3 }, "compass"); c.textContent = lab.bottom; svg.append(c); }
   }
+  $("planCaption").textContent = `${plan.caption ? `${plan.caption} ` : ""}Klepni na místnost: grafy níže ukážou ji. Klepnutím na dveře je otevřeš nebo zavřeš.`;
+}
+const doorIsOpen = (o) => o.always_open || (S.params.doors?.[o.id] ?? S.params.doors_open);
+function toggleDoor(id) {
+  const o = S.info.openings.find((d) => d.id === id);
+  S.params.doors = { ...(S.params.doors || {}), [id]: !doorIsOpen(o) };
+  renderDoors();
+  paramsChanged();
+}
+function setAllDoors(open) {
+  S.params.doors_open = open;
+  S.params.doors = {};
+  const cb = $("p_doors_open");
+  if (cb) cb.checked = open;
+  renderDoors();
+  paramsChanged();
+}
+function renderDoors() {
+  const doors = S.info.openings.filter((o) => !o.always_open);
+  for (const g of document.querySelectorAll(".plan svg .door")) {
+    const o = S.info.openings.find((d) => d.id === g.dataset.door);
+    const open = doorIsOpen(o);
+    g.classList.toggle("closed", !open);
+    g.setAttribute("aria-label", `Dveře ${o.label}: ${open ? "otevřené, klepnutím zavřít" : "zavřené, klepnutím otevřít"}`);
+    g.setAttribute("aria-pressed", String(!open));
+  }
+  const nOpen = doors.filter(doorIsOpen).length;
+  $("doorCount").textContent = `Dveře: ${nOpen} otevřených, ${doors.length - nOpen} zavřených`;
+}
+function doorTip(e, o) {
+  const tip = $("planTip");
+  tip.innerHTML = `<div class="tt-time"><b>Dveře ${esc(o.label)}</b></div><div>${doorIsOpen(o) ? "otevřené · klepnutím zavřít" : "zavřené · klepnutím otevřít"}</div>`;
+  placeTip(tip, e);
+}
+function placeTip(tip, e) {
+  tip.hidden = false;
+  const card = tip.parentElement.getBoundingClientRect();
+  let x = e.clientX - card.left + 14;
+  const y = e.clientY - card.top + 14;
+  if (x + 230 > card.width) x = e.clientX - card.left - 240;
+  tip.style.left = `${x}px`;
+  tip.style.top = `${y}px`;
 }
 function renderPlans() {
   const i = S.idx;
+  renderDoors();
   for (const el of document.querySelectorAll(".plan svg .room")) {
     const v = zoneValue(el.dataset.zone, S.q, i);
     el.style.fill = v === null ? theme.grid : tempColor(v);
@@ -374,16 +457,10 @@ function planTip(e, z) {
   const tip = $("planTip");
   const zone = S.info.zones.find((zz) => zz.id === z);
   const i = S.idx;
-  const rows = [["Vzduch", "air"], ["Podlaha", "floor"], ["Obvodová zeď", "wall"], ["Strop", "ceiling"]]
-    .filter(([, k]) => zoneValue(z, k, i) !== null)
-    .map(([t, k]) => `<div class="tt-row"><i style="border-color:transparent"></i><span>${t}</span><b>${fmt(zoneValue(z, k, i), 1)} °C</b></div>`).join("");
-  tip.innerHTML = `<div class="tt-time"><b>${zone.label}</b> · ${fmtTime(S.result?.t_h[i])}</div>${rows}`;
-  tip.hidden = false;
-  const card = tip.parentElement.getBoundingClientRect();
-  let x = e.clientX - card.left + 14, y = e.clientY - card.top + 14;
-  if (x + 220 > card.width) x = e.clientX - card.left - 230;
-  tip.style.left = `${x}px`;
-  tip.style.top = `${y}px`;
+  const rows = QTY.filter(([k]) => zoneValue(z, k, i) !== null)
+    .map(([k, t]) => `<div class="tt-row tt-plain"><span>${t}</span><b>${fmt(zoneValue(z, k, i), 1)} °C</b></div>`).join("");
+  tip.innerHTML = `<div class="tt-time"><b>${esc(zone.label)}</b> · ${fmtTime(S.result?.t_h[i])}</div>${rows}`;
+  placeTip(tip, e);
 }
 function drawScale() {
   const cv = $("scale");
@@ -562,7 +639,9 @@ function renderCharts() {
   const sT = [
     { label: "Vzduch", values: z.air, color: theme["series-1"] },
     z.floor && { label: "Povrch podlahy", short: "Podlaha", values: z.floor, color: theme["series-2"] },
-    z.wall && { label: "Povrch obvodové zdi", short: "Zeď", values: z.wall, color: theme["series-3"] },
+    z.wall_out && { label: "Povrch zdi ven", short: "Zeď ven", values: z.wall_out, color: theme["series-3"] },
+    z.wall_temp && { label: `Povrch zdi: ${tempWallLabel().toLowerCase()}`, short: tempWallShort(), values: z.wall_temp, color: theme["series-4"] },
+    z.wall_int && { label: "Povrch vnitřních zdí", short: "Vnitřní zeď", values: z.wall_int, color: theme["series-5"] },
     { label: "Venku", values: r.T_out, color: theme.context, dash: true, width: 1.5 },
   ].filter(Boolean);
   legend($("legendT"), sT);
@@ -602,26 +681,26 @@ function renderTiles() {
   $("tileE").textContent = `${fmt(e / 1000, 0)} kWh`;
   const gW = Object.values(S.scenUsed?.gains || {}).reduce((x, y) => x + y, 0);
   $("tileE_sub").textContent = gW > 0 ? `+ ${fmt((gW * r.t_h[i]) / 1000, 0)} kWh z kamen a přímotopu` : `za ${fmtTime(r.t_h[i])}`;
-  const n20 = Object.values(r.need20).reduce((x, y) => x + y, 0);
-  $("tileL").textContent = `${fmt(n20 / 1000, 1)} kW`;
-  $("tileL_sub").textContent = `při ${fmt(S.scenUsed.T_out, 0)} °C venku, ustáleně`;
+  if (S.design) {
+    const t = designTotals();
+    $("tileL_label").textContent = `Tepelná ztráta při ${fmt(S.Te, 0)} °C`;
+    $("tileL").textContent = `${fmt(t.total / 1000, 1)} kW`;
+    $("tileL_sub").textContent = `prostup ${fmt(t.trans / 1000, 1)} kW, větrání ${fmt(t.vent / 1000, 1)} kW`;
+  }
   $("timeLabel").textContent = fmtTime(r.t_h[i]);
 }
 function renderRooms() {
   const r = S.result, i = S.idx, tb = $("roomsTable");
   $("roomsWhen").textContent = `v čase ${fmtTime(r.t_h[i])}`;
-  const h = `<thead><tr><th></th><th class="grp" colspan="3">Teď</th><th class="grp" colspan="3">Ustáleně</th><th></th></tr>
-    <tr><th>Místnost</th><th>Vzduch</th><th>Podlaha</th><th>Zeď</th><th>Vzduch</th><th>Podlaha</th><th>Zeď</th><th>Na 20 °C</th></tr></thead>`;
-  let rows = "", tot = 0;
+  const h = `<thead><tr><th></th><th class="grp" colspan="5">Teď</th><th class="grp" colspan="2">Ustáleně</th></tr>
+    <tr><th>Místnost</th><th>Vzduch</th><th>Podlaha</th><th>Zeď ven</th><th>${esc(tempWallShort())}</th><th>Vnitřní zeď</th><th>Vzduch</th><th>Podlaha</th></tr></thead>`;
+  let rows = "";
   for (const z of S.info.zones) {
     const d = r.zones[z.id], ss = r.steady.zones[z.id] || {};
-    tot += r.need20[z.id];
-    rows += `<tr data-zone="${z.id}" class="${z.id === S.zone ? "sel" : ""}"><td>${z.label}</td>
-      <td>${fmt(d.air[i], 1)}</td><td>${fmt(d.floor?.[i], 1)}</td><td>${fmt(d.wall?.[i], 1)}</td>
-      <td class="muted">${fmt(ss.air, 1)}</td><td class="muted">${fmt(ss.floor, 1)}</td><td class="muted">${fmt(ss.wall, 1)}</td>
-      <td>${fmt(r.need20[z.id], 0)} W</td></tr>`;
+    rows += `<tr data-zone="${esc(z.id)}" class="${z.id === S.zone ? "sel" : ""}"><td>${esc(z.label)}</td>
+      <td>${fmt(d.air[i], 1)}</td><td>${fmt(d.floor?.[i], 1)}</td><td>${fmt(d.wall_out?.[i], 1)}</td><td>${fmt(d.wall_temp?.[i], 1)}</td><td>${fmt(d.wall_int?.[i], 1)}</td>
+      <td class="muted">${fmt(ss.air, 1)}</td><td class="muted">${fmt(ss.floor, 1)}</td></tr>`;
   }
-  rows += `<tr><td><b>Celkem</b></td><td colspan="6"></td><td><b>${fmt(tot, 0)} W</b></td></tr>`;
   tb.innerHTML = `${h}<tbody>${rows}</tbody>`;
   for (const tr of tb.querySelectorAll("tr[data-zone]")) tr.addEventListener("click", () => selectZone(tr.dataset.zone));
 }
@@ -637,9 +716,9 @@ function renderCircuits() {
   for (const c of S.circuits) {
     const q = r?.circuits?.[c.id]?.Q?.[i], tr = r?.circuits?.[c.id]?.T_return?.[i];
     T.area += c.area; T.len += c.length; T.feed += c.feed; T.vol += c.volume; T.q += q || 0;
-    rows += `<tr><td>${c.id}</td><td>${[...new Set(c.zones)].map(num).join(", ")}</td><td>${fmt(c.area, 1)} m²</td><td>${fmt(c.length, 0)} m</td>
+    rows += `<tr><td>${esc(c.id)}</td><td>${esc([...new Set(c.zones)].map(num).join(", "))}</td><td>${fmt(c.area, 1)} m²</td><td>${fmt(c.length, 0)} m</td>
       <td>${fmt(c.feed, 0)} m</td><td><b>${fmt(c.length + c.feed, 0)} m</b></td><td>${fmt(c.volume, 1)} l</td>
-      <td><input type="number" step="0.1" min="0" data-circ="${c.id}" value="${c.flow}" aria-label="Průtok okruhu ${c.id} v l/min"></td>
+      <td><input type="number" step="0.1" min="0" data-circ="${esc(c.id)}" value="${c.flow}" aria-label="Průtok okruhu ${esc(c.id)} v l/min"></td>
       <td>${fmt(c.velocity, 2)} m/s</td><td>${fmt(c.UA, 0)} W/K</td><td>${fmt(q, 0)} W</td><td>${tr === null || tr === undefined ? "–" : `${fmt(tr, 1)} °C`}</td></tr>`;
   }
   rows += `<tr><td><b>Celkem</b></td><td></td><td>${fmt(T.area, 1)} m²</td><td>${fmt(T.len, 0)} m</td><td>${fmt(T.feed, 0)} m</td><td><b>${fmt(T.len + T.feed, 0)} m</b></td><td>${fmt(T.vol, 0)} l</td><td></td><td></td><td></td><td><b>${fmt(T.q, 0)} W</b></td><td></td></tr>`;
@@ -654,10 +733,8 @@ function renderCircuits() {
     });
   }
 }
-function renderLosses() {
-  const r = S.result, i = S.idx, el = $("lossBars");
-  $("lossWhen").textContent = `v čase ${fmtTime(r.t_h[i])}`;
-  const items = Object.entries(r.losses).map(([k, v]) => [LOSS_NAMES[k] || k, v[i]]).sort((a, b) => b[1] - a[1]);
+function drawBars(el, items, unit = "W") {
+  items = items.filter(([, v]) => Math.abs(v) >= 0.5).sort((a, b) => b[1] - a[1]);
   const tot = items.reduce((a, [, v]) => a + v, 0);
   const max = Math.max(...items.map(([, v]) => Math.abs(v)), 1);
   el.replaceChildren();
@@ -666,15 +743,73 @@ function renderLosses() {
     const bar = document.createElement("div");
     bar.className = "bar";
     bar.style.width = `${(Math.abs(v) / max) * 100}%`;
-    const b = Object.assign(document.createElement("span"), { className: "v", textContent: `${fmt(v, 0)} W · ${fmt((100 * v) / tot, 0)} %` });
+    const b = Object.assign(document.createElement("span"), { className: "v", textContent: `${fmt(v, 0)} ${unit} · ${fmt((100 * v) / tot, 0)} %` });
     el.append(a, bar, b);
   }
   el.append(Object.assign(document.createElement("b"), { textContent: "Celkem" }), document.createElement("span"),
-    Object.assign(document.createElement("b"), { className: "v", textContent: `${fmt(tot, 0)} W` }));
+    Object.assign(document.createElement("b"), { className: "v", textContent: `${fmt(tot, 0)} ${unit}` }));
 }
+function renderLosses() {
+  const r = S.result, i = S.idx;
+  $("lossWhen").textContent = `v čase ${fmtTime(r.t_h[i])}`;
+  drawBars($("lossBars"), Object.entries(r.losses).map(([k, v]) => [LOSS_NAMES[k] || k, v[i]]));
+}
+const NOT_TRANS = new Set(["ventilation", "thermal_bridge", "rooms"]);
+function designTotals() {
+  const t = { total: 0, trans: 0, vent: 0, tb: 0, rooms: 0, byKind: {} };
+  for (const q of Object.values(S.design.zones)) {
+    for (const [k, v] of Object.entries(q)) {
+      t.byKind[k] = (t.byKind[k] || 0) + v;
+      t.total += v;
+      if (k === "ventilation") t.vent += v; else if (k === "rooms") t.rooms += v; else t.trans += v;
+      if (k === "thermal_bridge") t.tb += v;
+    }
+  }
+  return t;
+}
+function renderDesign() {
+  if (!S.design) return;
+  const t = designTotals();
+  $("dTotal").textContent = `${fmt(t.total / 1000, 1)} kW`;
+  $("dSplit").textContent = `prostup ${fmt(t.trans / 1000, 1)} kW (z toho tepelné mosty ${fmt(t.tb / 1000, 1)} kW), větrání ${fmt(t.vent / 1000, 1)} kW`;
+  drawBars($("designBars"), Object.entries(t.byKind).filter(([k]) => k !== "rooms").map(([k, v]) => [LOSS_NAMES[k] || k, v]));
+  const tb = $("designTable");
+  const focused = document.activeElement?.dataset?.tint;
+  let rows = "";
+  const tot = { tr: 0, v: 0, all: 0 };
+  for (const z of S.info.zones) {
+    const q = S.design.zones[z.id] || {};
+    let tr = 0, v = 0, all = 0;
+    for (const [k, x] of Object.entries(q)) { all += x; if (k === "ventilation") v += x; else if (k !== "rooms") tr += x; }
+    tot.tr += tr; tot.v += v; tot.all += all;
+    const Ti = S.Tint[z.id] ?? S.TintAll;
+    rows += `<tr><td>${esc(z.label)}</td>
+      <td><input type="number" step="1" data-tint="${esc(z.id)}" value="${Ti}" aria-label="Teplota v místnosti ${esc(z.label)} °C"></td>
+      <td>${fmt(tr, 0)}</td><td>${fmt(v, 0)}</td><td>${fmt(q.rooms || 0, 0)}</td><td><b>${fmt(all, 0)}</b></td>
+      <td class="muted">${z.floor_area ? fmt(all / z.floor_area, 0) : "–"}</td></tr>`;
+  }
+  rows += `<tr><td><b>Celkem</b></td><td></td><td><b>${fmt(tot.tr, 0)}</b></td><td><b>${fmt(tot.v, 0)}</b></td><td></td><td><b>${fmt(tot.all, 0)}</b></td><td></td></tr>`;
+  tb.innerHTML = `<thead><tr><th>Místnost</th><th>Uvnitř °C</th><th>Prostup W</th><th>Větrání W</th><th>Do místností W</th><th>Celkem W</th><th>W/m²</th></tr></thead><tbody>${rows}</tbody>`;
+  for (const inp of tb.querySelectorAll("input[data-tint]")) {
+    inp.addEventListener("change", () => {
+      const v = parseFloat(inp.value);
+      if (!Number.isFinite(v)) return;
+      if (v === S.TintAll) delete S.Tint[inp.dataset.tint]; else S.Tint[inp.dataset.tint] = v;
+      save();
+      refreshDesign();
+    });
+    if (inp.dataset.tint === focused) inp.focus();
+  }
+}
+function tempWallLabel() {
+  const ids = S.info.wall_boundaries.filter((b) => b !== "outdoor");
+  const bs = S.info.boundaries.filter((b) => ids.includes(b.id));
+  return bs.length === 1 && bs[0].wall_label ? bs[0].wall_label : "Zeď k temperovanému prostoru";
+}
+const tempWallShort = () => (tempWallLabel().length > 16 ? "Zeď k temper." : tempWallLabel());
 function renderAll() {
   if (!S.result) return;
-  renderTiles(); renderPlans(); renderCharts(); renderRooms(); renderCircuits(); renderLosses();
+  renderTiles(); renderPlans(); renderCharts(); renderRooms(); renderCircuits(); renderLosses(); renderDesign();
 }
 function setIdx(i) {
   S.idx = Math.max(0, Math.min(i, S.result.t_h.length - 1));
@@ -688,7 +823,7 @@ function selectZone(z) { S.zone = z; save(); renderPlans(); renderCharts(); rend
 async function loadSpec(text, origin) {
   S.specText = text;
   S.info = await call("load", text);
-  S.defaults = { ...Object.fromEntries(Object.entries(S.info.params).map(([k, p]) => [k, p.value])), ...Object.fromEntries(Object.entries(EXTRA_PARAMS).map(([k, p]) => [k, p.value])) };
+  S.defaults = { ...Object.fromEntries(Object.entries(S.info.params).map(([k, p]) => [k, p.value])), ...Object.fromEntries(Object.entries(EXTRA_PARAMS).map(([k, p]) => [k, p.value])), doors: {} };
   const saved = origin === "reset" ? null : loadSaved();
   S.params = { ...S.defaults };
   S.flows = {};
@@ -698,9 +833,23 @@ async function loadSpec(text, origin) {
   }
   if (saved?.zone && S.info.zones.some((z) => z.id === saved.zone)) S.zone = saved.zone;
   else if (!S.info.zones.some((z) => z.id === S.zone)) S.zone = S.info.zones[0].id;
-  if (saved?.q) S.q = saved.q;
-  for (const b of $("qtySeg").querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.q === S.q));
-  $("houseName").textContent = `${S.info.name} · ${S.info.zones.length} místností, ${S.info.circuits.length} okruhů podlahovky. Výpočet běží v prohlížeči (Python, balík fancoil).`;
+  const doorIds = new Set(S.info.openings.map((o) => o.id));
+  S.params.doors = Object.fromEntries(Object.entries(S.params.doors || {}).filter(([k]) => doorIds.has(k)));
+  S.q = QTY.some(([k]) => k === saved?.q) ? saved.q : "air";
+  S.Te = Number.isFinite(saved?.Te) ? saved.Te : S.info.design?.T_e ?? -15;
+  S.TintAll = Number.isFinite(saved?.TintAll) ? saved.TintAll : S.info.design?.T_int ?? 20;
+  S.Tint = Object.fromEntries(Object.entries(saved?.Tint || {}).filter(([k]) => S.info.zones.some((z) => z.id === k)));
+  $("d_Te").value = S.Te;
+  $("d_Tint").value = S.TintAll;
+  $("qtySeg").replaceChildren(...QTY.map(([k, t]) => Object.assign(document.createElement("button"), {
+    type: "button", textContent: k === "wall_temp" ? tempWallShort() : t,
+  })));
+  [...$("qtySeg").children].forEach((b, n) => {
+    b.dataset.q = QTY[n][0];
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(QTY[n][0] === S.q));
+  });
+  $("houseName").textContent = `${S.info.name} · ${S.info.zones.length} místností, ${S.info.circuits.length} okruhů podlahovky. Výpočet běží přímo v prohlížeči (přepis balíku fancoil).`;
   $("notes").replaceChildren(...S.info.notes.map((n) => Object.assign(document.createElement("li"), { textContent: n })));
   $("specInfo").textContent = origin === "file" ? "Dům je načtený ze souboru a uložený jen v tomto prohlížeči." : "";
   buildScenario(saved?.scen);
@@ -708,6 +857,7 @@ async function loadSpec(text, origin) {
   buildPlans();
   S.circuits = await call("circuits", JSON.stringify(paramsForRun()));
   renderCircuits();
+  await refreshDesign();
   $("overlay").hidden = true;
   $("runBtn").disabled = false;
   await run();
@@ -746,15 +896,31 @@ async function boot() {
     location.reload();
   });
   $("specFile").addEventListener("change", pickSpec);
+  for (const [id, key] of [["d_Te", "Te"], ["d_Tint", "TintAll"]]) {
+    $(id).addEventListener("input", () => {
+      const v = parseFloat($(id).value);
+      if (!Number.isFinite(v)) return;
+      S[key] = v;
+      save();
+      clearTimeout(S.dTimer);
+      S.dTimer = setTimeout(refreshDesign, 250);
+    });
+  }
+  $("doorsOpenAll").addEventListener("click", () => setAllDoors(true));
+  $("doorsCloseAll").addEventListener("click", () => setAllDoors(false));
   try {
+    SAVED = await hotData();
     await call("boot");
     $("loadText").textContent = "Načítám popis domu…";
+    // the house next to the page comes first; a file picked by hand is remembered for when there is none
     let text = null, origin = "site";
-    try { text = localStorage.getItem(`${LS}.spec`); } catch { /* ignore */ }
-    if (text) origin = "file";
-    else {
+    try {
       const r = await fetch("data/dum.json");
       if (r.ok) text = await r.text();
+    } catch { /* no house next to the page */ }
+    if (!text) {
+      try { text = localStorage.getItem(`${LS}.spec`); } catch { /* ignore */ }
+      if (text) origin = "file";
     }
     if (!text) {
       const box = document.querySelector("#overlay .overlay-box");
@@ -780,6 +946,16 @@ async function boot() {
     box.innerHTML = `<strong>Nepodařilo se spustit výpočet.</strong><span>${String(err.message || err)}</span>`;
     setStatus("error", "Chyba");
   }
+}
+function hotData() {
+  const h = window.claude?.hot;
+  if (!h) return Promise.resolve(null);
+  try { h.snapshot?.(snapshot); } catch { /* ignore */ }
+  return new Promise((res) => {
+    const t = setTimeout(() => res(null), 1500);
+    const done = (d) => { clearTimeout(t); res(d && d.params ? d : null); };
+    try { if (h.ready) h.ready(done); else done(h.data); } catch { done(null); }
+  });
 }
 function play() {
   if (!S.result) return;

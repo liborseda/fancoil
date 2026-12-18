@@ -108,6 +108,7 @@ class Pipe:
 PIPES = {
     "PE-Xa 16x2": Pipe("PE-Xa 16x2", 0.016, 0.002, 0.35),
     "PE-Xa 17x2": Pipe("PE-Xa 17x2", 0.017, 0.002, 0.35),
+    "PE-Xa 18x2": Pipe("PE-Xa 18x2", 0.018, 0.002, 0.35),
     "PE-Xa 20x2": Pipe("PE-Xa 20x2", 0.020, 0.002, 0.35),
     "PE-RT 16x2": Pipe("PE-RT 16x2", 0.016, 0.002, 0.40),
     "PE-RT/Al/PE-RT 16x2": Pipe("PE-RT/Al/PE-RT 16x2", 0.016, 0.002, 0.45),

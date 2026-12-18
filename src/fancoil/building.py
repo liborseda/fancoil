@@ -32,6 +32,9 @@ Simplifications
    screed needs. `FloorLoop` keeps them and is used to check this.
 7. An open doorway exchanges air at a rate linearised around a temperature
    difference dT_door (Brown and Solvason: V = Cd/3 W sqrt(g H^3 dT / T)).
+   Each doorway with an "id" can be opened or closed on its own
+   (params["doors"]); a closed door is a U value. Passages without a door
+   ("always_open") stay open.
 8. With the flows fixed the model is linear and time-invariant,
        C dT/dt = K T + L u,
    massless nodes are eliminated, and the rest is discretised exactly for
@@ -40,6 +43,16 @@ Simplifications
 
 Inputs u: the boundary temperatures named in the spec, the supply water
 temperature ("supply") and the heat gains named in the spec (W).
+
+A boundary is "outdoor" (the default for the one with id "outdoor") or
+"tempered" (a neighbour, a cellar, the ground: anything held at its own
+temperature); wall surface temperatures are reported per kind: towards the
+outdoors, towards tempered spaces and between rooms. Linear thermal bridges
+are added as a surcharge dU_tb on the outdoor envelope (EN ISO 13789).
+
+`design_heat_loss` gives the design heat load of every room as in EN 12831
+(simplified): U A (T_int - T_boundary) for every element, the thermal-bridge
+surcharge, and ventilation n V rho c (T_int - T_e).
 """
 
 from __future__ import annotations
@@ -97,6 +110,8 @@ DEFAULT_PARAMS = {
     "doors_open": True,
     "dT_door": 1.0,  # [K] for the linearised doorway air exchange
     "door_U": 2.0,  # closed interior door [W/(m2 K)]
+    "doors": {},  # doorway id -> True (open) / False (closed), overrides doors_open
+    "dU_tb": 0.0,  # thermal-bridge surcharge on the outdoor envelope [W/(m2 K)]
     "state_factor": 1.0,
     "strips": 1,  # 1: spiral (bifilar) layout, the floor of a room evenly warm; n > 1: meander, n strips in series
     # water
@@ -107,10 +122,10 @@ DEFAULT_PARAMS = {
 }
 
 
-def _mat(name, params) -> Material:
+def _mat(name, params, materials=None) -> Material:
     if name == "screed":
         name = params["screed"]
-    m = MATERIALS[name]
+    m = (materials or MATERIALS)[name]
     if name == params.get("screed") and params.get("screed_k"):
         m = Material(m.name, float(params["screed_k"]), m.rho, m.c)
     return m
@@ -266,6 +281,9 @@ class Building:
         self.zone = {z["id"]: z for z in spec["zones"]}
         self.boundaries = [b["id"] for b in spec["boundaries"]]
         self.spec_boundaries = {b["id"]: b for b in spec["boundaries"]}
+        self.materials = dict(MATERIALS)
+        for name, m in (spec.get("materials") or {}).items():  # {"name": {"k":, "rho":, "c":}}
+            self.materials[name] = Material(name, float(m["k"]), float(m["rho"]), float(m["c"]))
         self.gains = [g["id"] for g in spec.get("gains", [])]
         self.inputs = list(self.boundaries) + ["supply"] + list(self.gains)
         self.circuits = self._circuit_info()
@@ -312,7 +330,7 @@ class Building:
             if name == "R":
                 out.append(Layer(Material("resistance", 1.0, 0.0, 0.0), t))
             else:
-                out.append(Layer(_mat(name, self.p), t, int(it[2]) if len(it) > 2 else None))
+                out.append(Layer(_mat(name, self.p, self.materials), t, int(it[2]) if len(it) > 2 else None))
         return out
 
     def _chain(self, net, layers, area, prefix, state_a=True, state_b=False):
@@ -329,6 +347,15 @@ class Building:
     def _surface(self, net, node, zone, area, h_c):
         net.link(node, self._air[zone], h_c * area)
         net.link(node, self._star[zone], H_RAD * area)
+
+    def boundary_kind(self, b: str) -> str:
+        """"outdoor" or "tempered"."""
+        return self.spec_boundaries[b].get("kind", "outdoor" if b == "outdoor" else "tempered")
+
+    def door_open(self, d: dict) -> bool:
+        if d.get("always_open"):
+            return True
+        return bool((self.p.get("doors") or {}).get(d.get("id"), self.p["doors_open"]))
 
     def _r_out(self, to, item):
         if "R_out" in item:
@@ -348,6 +375,92 @@ class Building:
                 out[key] = {**w, "area": area}
         return list(out.values())
 
+    def envelope_area(self) -> dict:
+        """Area of each zone's envelope towards outdoor boundaries (walls, roofs, windows) [m2]."""
+        out = {}
+        for w in self._merged_walls():
+            if "to" in w and self.boundary_kind(w["to"]) == "outdoor" and w["area"] > 0:
+                out[w["zone"]] = out.get(w["zone"], 0.0) + w["area"]
+        for o in self.spec.get("windows", []):
+            if self.boundary_kind(o.get("to", "outdoor")) == "outdoor":
+                out[o["zone"]] = out.get(o["zone"], 0.0) + max(float(self.v(o["area"])), 0.0)
+        return out
+
+    def design_heat_loss(self, T_e: float = -15.0, T_int=20.0, T: dict | None = None) -> dict:
+        """Design heat load of each zone (EN 12831, simplified) [W], by kind.
+
+        Every element to a boundary loses U A (T_int - T_b), with the constant surface
+        resistances of the model (EN ISO 6946); the outdoor envelope adds the thermal-bridge
+        surcharge dU_tb ("thermal_bridge"); the air change n V rho c (T_int - T_e)
+        ("ventilation"). Outdoor boundaries are at T_e, the others at T[b] or their default.
+        T_int is one temperature or {zone: temperature}; rooms at different temperatures
+        also exchange heat through internal walls, ceilings, doorways and air links ("rooms").
+        Returns {zone: {kind: W}}."""
+        p, spec = self.p, self.spec
+        T = dict(T or {})
+        Tb = {}
+        for b in self.boundaries:
+            if self.boundary_kind(b) == "outdoor":
+                Tb[b] = float(T_e)
+            else:
+                Tb[b] = float(T[b]) if b in T else float(self.spec_boundaries[b].get("default", T_e))
+        Ti = {z: float(T_int[z] if isinstance(T_int, dict) else T_int) for z in self.zones}
+        out = {z: {} for z in self.zones}
+
+        def add(z, tag, q):
+            out[z][tag] = out[z].get(tag, 0.0) + q
+
+        def between(a, b, G):
+            if G > 0 and Ti[a] != Ti[b]:
+                add(a, "rooms", G * (Ti[a] - Ti[b]))
+                add(b, "rooms", G * (Ti[b] - Ti[a]))
+
+        r_si = {"wall": 1.0 / (H_WALL + H_RAD), "roof": 1.0 / (H_UP + H_RAD), "ceiling": 1.0 / (H_UP + H_RAD),
+                "floor": 1.0 / (H_DOWN + H_RAD)}
+        for w in self._merged_walls():
+            if w["area"] <= 0:
+                continue
+            pos = w.get("position", "wall")
+            r = sum(l.R for l in self.layers(spec["constructions"][w["construction"]]))
+            if "other" in w:
+                between(w["zone"], w["other"], w["area"] / (2 * r_si[pos] + r))
+            else:
+                to = w["to"]
+                U = 1.0 / (r_si[pos] + r + self._r_out(to, w))
+                add(w["zone"], w.get("tag", w["construction"]), U * w["area"] * (Ti[w["zone"]] - Tb[to]))
+        for o in spec.get("windows", []):
+            area, U = float(self.v(o["area"])), float(self.v(o.get("U", 1.0)))
+            if area > 0 and U > 0:
+                to = o.get("to", "outdoor")
+                add(o["zone"], "door" if o.get("kind") == "door" else "window", U * area * (Ti[o["zone"]] - Tb[to]))
+        for fl in spec.get("floors", []):
+            area = float(self.v(fl["area"]))
+            above, below = self.floor_layers(fl)
+            r = sum(l.R for l in above + below)
+            to = fl["to"]
+            if isinstance(to, dict):
+                tot = sum(to.values())
+                for z2, frac in to.items():
+                    between(fl["zone"], z2, area * frac / tot / (r_si["floor"] + r + r_si["ceiling"]))
+            else:
+                U = 1.0 / (r_si["floor"] + r + self._r_out(to, fl))
+                add(fl["zone"], f"floor_{to}", U * area * (Ti[fl["zone"]] - Tb[to]))
+        dU = float(p["dU_tb"])
+        if dU > 0:
+            for z, a in self.envelope_area().items():
+                add(z, "thermal_bridge", dU * a * (Ti[z] - float(T_e)))
+        to_v = spec.get("ventilation_to", "outdoor")
+        for z in self.zones:
+            add(z, "ventilation", RHO_C_AIR * float(p["air_change"]) * float(self.zone[z]["volume"]) / 3600.0
+                * (Ti[z] - Tb[to_v]))
+        for d in spec.get("openings", []):
+            W, H = float(d["width"]), float(d["height"])
+            G = door_conductance(W, H, float(p["dT_door"])) if self.door_open(d) else float(p["door_U"]) * W * H
+            between(d["a"], d["b"], G)
+        for l in spec.get("air_links", []):
+            between(l["a"], l["b"], float(self.v(l["G"])))
+        return out
+
     # ------------------------------------------------------------ pipes
     def pipe_geometry(self):
         d_o = float(self.p["pipe_d"])
@@ -359,7 +472,7 @@ class Building:
         d_o, _ = self.pipe_geometry()
         t = float(self.v(fl.get("screed_thickness", "$screed_thickness")))
         t_above = min(t, float(self.p["pipe_cover"]) + d_o / 2)
-        scr = _mat("screed", self.p)
+        scr = _mat("screed", self.p, self.materials)
         above = self.layers(fl.get("covering"))
         below = []
         if t_above > 1e-3:
@@ -459,7 +572,8 @@ class Building:
                 nodes, _, r_end = self._chain(net, lay, area, f"w{n_w}", True, False)
                 self._surface(net, nodes[0], zid, area, h_c)
                 net.bound(nodes[-1], to, 1.0 / (r_end + self._r_out(to, w) / area), w.get("tag", w["construction"]))
-                (ceil_surf if pos == "roof" else wall_surf)[zid].append((nodes[0], area, "ext" if pos == "wall" else pos))
+                kind = "out" if self.boundary_kind(to) == "outdoor" else "temp"
+                (ceil_surf if pos == "roof" else wall_surf)[zid].append((nodes[0], area, kind if pos == "wall" else pos))
         # windows and external doors (massless)
         for n_o, o in enumerate(spec.get("windows", [])):
             area = float(self.v(o["area"]))
@@ -470,11 +584,15 @@ class Building:
             s = net.node(f"o{n_o}", 0.0)
             self._surface(net, s, zid, area, H_WALL)
             net.bound(s, o.get("to", "outdoor"), area / max(1.0 / U - R_SI, 1e-3), "door" if o.get("kind") == "door" else "window")
+        # thermal bridges: a surcharge on the outdoor envelope, from the room air
+        if float(p["dU_tb"]) > 0:
+            for zid, a_env in self.envelope_area().items():
+                net.bound(self._air[zid], "outdoor", float(p["dU_tb"]) * a_env, "thermal_bridge")
         # doorways between zones
         for d in spec.get("openings", []):
             a, b = self._air[d["a"]], self._air[d["b"]]
             W, H = float(d["width"]), float(d["height"])
-            if p["doors_open"]:
+            if self.door_open(d):
                 net.link(a, b, door_conductance(W, H, float(p["dT_door"])))
             else:
                 net.link(a, b, float(p["door_U"]) * W * H)
@@ -587,9 +705,13 @@ class Building:
             if zid in floor_top:
                 add(f"{zid}.floor", mean(floor_top[zid]))
                 add(f"{zid}.pipe_plane", mean(floor_pp[zid]))
-            ext = [s for s in wall_surf[zid] if s[2] == "ext"] or wall_surf[zid]
-            if ext:
-                add(f"{zid}.wall", mean(ext))
+            by_kind = {k: [s for s in wall_surf[zid] if s[2] == k] for k in ("out", "temp", "int")}
+            for k, items in by_kind.items():
+                if items:
+                    add(f"{zid}.wall_{k}", mean(items))
+            main = by_kind["out"] or by_kind["temp"] or by_kind["int"]
+            if main:
+                add(f"{zid}.wall", mean(main))
             if ceil_surf[zid]:
                 add(f"{zid}.ceiling", mean(ceil_surf[zid]))
         total_q = {}

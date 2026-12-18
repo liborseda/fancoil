@@ -9,10 +9,12 @@ py/manifest.json and writes the listed Python files into its virtual file
 system before importing fancoil. Package data (the radiator catalogue) is left
 out: the page does not use it.
 
-The second is the house page (house.html as index.html) with the same sources
-bundled into one file, py/bundle.json, and optionally the house description as
-data/dum.json. It is not part of the public site: a house is private, so host
-it where only its owner can open it.
+The second is the house page (house.html as index.html) with its model in
+JavaScript (house_engine.js, a port of fancoil.building that
+tests/test_house_engine.py checks against the Python), and optionally the house
+description as data/dum.json. It loads nothing from other sites, so it also
+runs where a page may only fetch its own files. It is not part of the public
+site: a house is private, so host it where only its owner can open it.
 """
 
 import json
@@ -34,8 +36,7 @@ def _sources() -> dict:
         if "__pycache__" in rel:
             continue
         files[f"fancoil/{rel}"] = src.read_text()
-    for name in ("fancoil_web.py", "house_web.py"):
-        files[name] = (WEB / name).read_text()
+    files["fancoil_web.py"] = (WEB / "fancoil_web.py").read_text()
     return files
 
 
@@ -46,7 +47,7 @@ def build(out: Path) -> None:
     for name in ("index.html", "style.css", "app.js"):
         shutil.copy2(WEB / name, out / name)
     py = out / "py"
-    files = {k: v for k, v in _sources().items() if k != "house_web.py"}
+    files = _sources()
     for rel, text in files.items():
         (py / rel).parent.mkdir(parents=True, exist_ok=True)
         (py / rel).write_text(text)
@@ -58,17 +59,15 @@ def build(out: Path) -> None:
 def build_house(out: Path, spec: Path | None = None) -> None:
     if out.exists():
         shutil.rmtree(out)
-    (out / "py").mkdir(parents=True)
+    out.mkdir(parents=True)
     html = (WEB / "house.html").read_text().replace('href="index.html"', f'href="{PUBLIC_URL}"')
     (out / "index.html").write_text(html)
-    for name in ("style.css", "house.css", "house.js", "house_worker.js"):
+    for name in ("style.css", "house.css", "house.js", "house_worker.js", "house_engine.js"):
         shutil.copy2(WEB / name, out / name)
-    files = {k: v for k, v in _sources().items() if k != "fancoil_web.py"}
-    (out / "py" / "bundle.json").write_text(json.dumps({"files": files}))
     if spec:
         (out / "data").mkdir()
         shutil.copy2(spec, out / "data" / "dum.json")
-    print(f"house page written to {out} ({len(files)} python files{', with ' + str(spec) if spec else ''})")
+    print(f"house page written to {out}{' with ' + str(spec) if spec else ''}")
 
 
 if __name__ == "__main__":
