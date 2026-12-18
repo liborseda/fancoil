@@ -70,6 +70,7 @@ print(res.Q[-1], res.T_wo[-1])
 | `fancoil.engine`, `params`, `steady`, `simulate` | The fan coil of the papers (`ParcelCoil`, `dostal2021_fcu`). |
 | `fancoil.radiator` | Panel radiators (`Radiator`, `RadiatorSpec`, `korado`). |
 | `fancoil.floor` | Floor-heating circuits (`FloorLoop`, `FloorSpec`, material, covering and pipe presets). |
+| `fancoil.building` | A linear multi-zone house with floor heating (`Building`), described by a JSON spec. |
 | `fancoil.reference` | A finite-volume fan-coil model for comparison. |
 | `fancoil.modelica` | Python ports of Modelica Buildings Library models and a reader for its reference results, for cross-checking. |
 
@@ -130,6 +131,42 @@ gives heat to the room with the EN 1264 base characteristic, split into a
 convective and a radiative part, or with free convection and radiation
 (`surface="detailed"`). Meander and spiral layouts give the same model: heat
 flow along the floor between neighbouring pipe runs is neglected.
+
+## A whole house
+
+`fancoil.building` simulates a house room by room: each room is an air node
+and a radiant node, walls, roofs and floors are layered RC chains, windows and
+doors are U values, open doorways and the stairwell exchange air, and the
+floor-heating circuits run through the rooms in series. With the water flows
+fixed the model is linear, so it is discretised once, exactly (one matrix
+exponential), and a 10-minute step is one matrix-vector product: a week of a
+15-room house with about 500 temperatures takes a fraction of a second.
+
+```python
+import json
+import fancoil as fc
+
+b = fc.Building(json.load(open("house.json")), {"spacing": 0.10, "flow_lpm": 2.0})
+r = b.simulate(days=7, dt=600, T={"outdoor": -5.0, "ground": 8.0}, T_init=12.0,
+               supply=(35.0, 0.0, 35.0))      # start, ramp K/day, maximum
+print(r["names"][:5], r["Y"][-1, :5])
+```
+
+The spec lists zones, walls (layers or a named construction), windows,
+openings, floors (layers above and below the pipe plane), circuits (segments
+through the zones) and boundaries; any number in it can be written as
+`"$name"` and is then taken from the parameters (pipe spacing and diameter,
+screed, coverings, insulation thicknesses, flows, ...). The module docstring
+lists the simplifications. Checked against `FloorLoop`: a slab split into 10
+strips in series gives the same heat within 0.1 %, and the surface warms up
+within about 0.1 K (`tests/test_building.py`). One isothermal slab per room
+(a spiral layout, the default) gives about 10 % less heat than a meander.
+
+`web/house.html` is a Czech page for it: scenario (outdoor and initial
+temperatures, when the heating starts, supply temperature and ramp, flows per
+circuit), the house parameters, floor plans coloured by air, floor, wall or
+ceiling temperature over time, charts per room, and the heat balance. It loads
+the house from `data/dum.json` next to the page, or from a file you pick.
 
 ## Validation
 

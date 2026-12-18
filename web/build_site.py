@@ -21,8 +21,11 @@ def build(out: Path) -> None:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    for name in ("index.html", "style.css", "app.js"):
+    for name in ("index.html", "style.css", "app.js", "house.html", "house.css", "house.js", "house_worker.js"):
         shutil.copy2(WEB / name, out / name)
+    data = WEB / "data"  # optional house description(s) for house.html, e.g. data/dum.json
+    if data.is_dir():
+        shutil.copytree(data, out / "data")
     py = out / "py"
     (py / "fancoil").mkdir(parents=True)
     files = []
@@ -33,8 +36,9 @@ def build(out: Path) -> None:
         (py / "fancoil" / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, py / "fancoil" / rel)
         files.append(f"fancoil/{rel}")
-    shutil.copy2(WEB / "fancoil_web.py", py / "fancoil_web.py")
-    files.append("fancoil_web.py")
+    for name in ("fancoil_web.py", "house_web.py"):
+        shutil.copy2(WEB / name, py / name)
+        files.append(name)
     (py / "manifest.json").write_text(json.dumps({"files": files}, indent=1))
     (out / ".nojekyll").write_text("")
     print(f"site written to {out} ({len(files)} python files)")
