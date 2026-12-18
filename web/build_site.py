@@ -40,10 +40,20 @@ def _sources() -> dict:
     return files
 
 
-def build(out: Path) -> None:
+MARK = ".fancoil-build"  # marks a folder this script wrote, so it never deletes anything else
+
+
+def _fresh(out: Path) -> None:
     if out.exists():
+        if any(out.iterdir()) and not (out / MARK).exists():
+            sys.exit(f"{out} is not empty and was not written by this script: not deleting it")
         shutil.rmtree(out)
     out.mkdir(parents=True)
+    (out / MARK).write_text("")
+
+
+def build(out: Path) -> None:
+    _fresh(out)
     for name in ("index.html", "style.css", "app.js"):
         shutil.copy2(WEB / name, out / name)
     py = out / "py"
@@ -57,16 +67,15 @@ def build(out: Path) -> None:
 
 
 def build_house(out: Path, spec: Path | None = None) -> None:
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    data = spec.read_bytes() if spec else None  # before _fresh: the file may lie in the old output
+    _fresh(out)
     html = (WEB / "house.html").read_text().replace('href="index.html"', f'href="{PUBLIC_URL}"')
     (out / "index.html").write_text(html)
     for name in ("style.css", "house.css", "house.js", "house_worker.js", "house_engine.js"):
         shutil.copy2(WEB / name, out / name)
-    if spec:
+    if data is not None:
         (out / "data").mkdir()
-        shutil.copy2(spec, out / "data" / "dum.json")
+        (out / "data" / "dum.json").write_bytes(data)
     print(f"house page written to {out}{' with ' + str(spec) if spec else ''}")
 
 

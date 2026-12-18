@@ -117,3 +117,4 @@ td.muted { color: var(--text-secondary); }
 .design-rooms summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 #designTable td:first-child, #designTable th:first-child { text-align: left; }
 #designTable input { width: 56px; }
+input[aria-invalid="true"] { outline: 2px solid #dc3c3d; outline-offset: 1px; }

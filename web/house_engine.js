@@ -322,7 +322,11 @@ class Network {
     this.tags = new Map(); // tag -> [[node, input, G]]
   }
   node(name, C = 0.0) { this.names.push(name); this.C.push(Number(C)); return this.C.length - 1; }
-  _add(d, i, j, v) { const key = `${i},${j}`; d.set(key, (d.get(key) || 0.0) + v); }
+  _add(d, i, j, v) {
+    if (!Number.isInteger(i) || !Number.isInteger(j)) throw new Error(`no such node: ${i}, ${j} (a zone, or a layer without mass, missing)`);
+    const key = `${i},${j}`;
+    d.set(key, (d.get(key) || 0.0) + v);
+  }
   inp(name) { if (!this.k.has(name)) throw new Error(`unknown input: ${name}`); return this.k.get(name); }
   link(i, j, G) {
     if (!(G > 0) || i === j) return;

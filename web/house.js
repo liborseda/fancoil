@@ -65,11 +65,15 @@ const pending = new Map();
 let msgId = 0;
 worker.onmessage = (e) => {
   const m = e.data;
-  if (m.progress) { $("loadText").textContent = m.progress; return; }
   const p = pending.get(m.id);
   if (!p) return;
   pending.delete(m.id);
   if (m.ok) p.resolve(m.data === "null" ? null : JSON.parse(m.data)); else p.reject(new Error(m.error));
+};
+worker.onerror = (e) => {
+  e.preventDefault();
+  for (const p of pending.values()) p.reject(new Error("výpočet se nespustil (chyba ve skriptu výpočtu)"));
+  pending.clear();
 };
 function call(cmd, ...args) {
   return new Promise((resolve, reject) => { const id = ++msgId; pending.set(id, { resolve, reject }); worker.postMessage({ id, cmd, args }); });
@@ -106,6 +110,20 @@ function loadSaved() {
   if (SAVED) return SAVED;
   try { return JSON.parse(localStorage.getItem(LS) || "null"); } catch { return null; }
 }
+
+// a number field that is empty or outside its min..max is marked invalid; runs wait until it is fixed
+const badNumber = (inp) => inp.value === "" || inp.validity.badInput || inp.validity.rangeUnderflow || inp.validity.rangeOverflow;
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (t.type !== "number") return;
+  if (!badNumber(t)) { t.removeAttribute("aria-invalid"); return; }
+  t.setAttribute("aria-invalid", "true");
+  setStatus("error", `Neplatná hodnota: ${fieldName(t)}`);
+}, true); // capture: before the field's own handler reads it
+const fieldName = (inp) => {
+  const name = (inp.labels?.[0]?.firstChild?.textContent || inp.getAttribute("aria-label") || inp.id).trim();
+  return inp.min !== "" || inp.max !== "" ? `${name} (${inp.min || "…"} až ${inp.max || "…"})` : name;
+};
 
 // ------------------------------------------------------------------ building the controls
 function numField(id, label, value, unit, step, opts = {}) {
@@ -172,11 +190,13 @@ function buildScenario(saved) {
       if (z) row.querySelector("label").append(Object.assign(document.createElement("span"), { className: "sub", textContent: `${z.num} ${z.label.replace(/\s*\(\d+\)$/, "")}` }));
     }
   }
-  if (saved) for (const k of SCEN_IDS) if (saved[k] !== undefined && $(`s_${k}`)) $(`s_${k}`).value = saved[k];
-  for (const k of SCEN_IDS) $(`s_${k}`).addEventListener(k === "init" ? "change" : "input", changed);
-  const fl = $("p_flow_lpm");
-  fl.value = S.params.flow_lpm;
-  fl.addEventListener("input", () => { const v = parseFloat(fl.value); if (v > 0) { S.params.flow_lpm = v; paramsChanged(); } });
+  for (const k of SCEN_IDS) {
+    const el = $(`s_${k}`);
+    if (saved?.[k] !== undefined && saved[k] !== null) el.value = saved[k];
+    else el.value = el.tagName === "SELECT" ? (el.querySelector("option[selected]") || el.options[0]).value : el.defaultValue;
+    el.removeAttribute("aria-invalid");
+  }
+  $("p_flow_lpm").value = S.params.flow_lpm;
 }
 
 function buildParams() {
@@ -221,7 +241,10 @@ function buildParams() {
       } else if (typeof p.value === "number") {
         const sc = p.scale || 1;
         const r = numField(`p_${k}`, p.label, roundTo(S.params[k] * sc, p.step || 0.01), p.unit, p.step ?? "any", { min: p.min, max: p.max });
-        r.inp.addEventListener("input", () => { const v = parseFloat(r.inp.value); if (Number.isFinite(v)) { S.params[k] = v / sc; markChanged(box, k); paramsChanged(); } });
+        r.inp.addEventListener("input", () => {
+          if (r.inp.hasAttribute("aria-invalid")) return;
+          S.params[k] = parseFloat(r.inp.value) / sc; markChanged(box, k); paramsChanged();
+        });
         row = r.row;
       } else continue;
       box.append(row);
@@ -275,6 +298,7 @@ async function refreshDesign() {
   const T = {};
   for (const b of S.info.boundaries) if (b.id !== "outdoor") T[b.id] = parseFloat($(`b_${b.id}`).value);
   const T_int = Object.fromEntries(S.info.zones.map((z) => [z.id, S.Tint[z.id] ?? S.TintAll]));
+  if (Object.values(T).some((v) => !Number.isFinite(v))) return;
   try {
     S.design = await call("design", JSON.stringify(paramsForRun()), JSON.stringify({ T_e: S.Te, T_int, T }));
     renderDesign();
@@ -289,6 +313,8 @@ function schedule() {
 async function run() {
   clearTimeout(S.timer);
   if (S.busy) { S.again = true; return; }
+  const bad = document.querySelector("main input[aria-invalid]");
+  if (bad) { setStatus("error", `Neplatná hodnota: ${fieldName(bad)}`); return; }
   S.busy = true;
   $("runBtn").disabled = true;
   setStatus("busy", "Počítám…");
@@ -525,7 +551,7 @@ class LineChart {
     if (i === null) return;
     this.hoverI = i;
     this.draw();
-    const rows = this.series.map((s) => `<div class="tt-row"><i class="${s.dash ? "dash" : ""}" style="border-color:${s.color}"></i><span>${s.label}</span><b>${fmt(s.values[i], this.digits)} ${this.unit}</b></div>`).join("");
+    const rows = this.series.map((s) => `<div class="tt-row"><i class="${s.dash ? "dash" : ""}" style="border-color:${s.color}"></i><span>${esc(s.label)}</span><b>${fmt(s.values[i], this.digits)} ${this.unit}</b></div>`).join("");
     this.tip.innerHTML = `<div class="tt-time">${fmtTime(this.t[i])}</div>${rows}`;
     this.tip.hidden = false;
     const g = this.geom(), x = g.l + ((this.t[i] - this.t[0]) / (this.t[this.t.length - 1] - this.t[0])) * (g.w - g.l - g.r);
@@ -691,6 +717,7 @@ function renderTiles() {
 }
 function renderRooms() {
   const r = S.result, i = S.idx, tb = $("roomsTable");
+  if (!r) return;
   $("roomsWhen").textContent = `v čase ${fmtTime(r.t_h[i])}`;
   const h = `<thead><tr><th></th><th class="grp" colspan="5">Teď</th><th class="grp" colspan="2">Ustáleně</th></tr>
     <tr><th>Místnost</th><th>Vzduch</th><th>Podlaha</th><th>Zeď ven</th><th>${esc(tempWallShort())}</th><th>Vnitřní zeď</th><th>Vzduch</th><th>Podlaha</th></tr></thead>`;
@@ -718,7 +745,7 @@ function renderCircuits() {
     T.area += c.area; T.len += c.length; T.feed += c.feed; T.vol += c.volume; T.q += q || 0;
     rows += `<tr><td>${esc(c.id)}</td><td>${esc([...new Set(c.zones)].map(num).join(", "))}</td><td>${fmt(c.area, 1)} m²</td><td>${fmt(c.length, 0)} m</td>
       <td>${fmt(c.feed, 0)} m</td><td><b>${fmt(c.length + c.feed, 0)} m</b></td><td>${fmt(c.volume, 1)} l</td>
-      <td><input type="number" step="0.1" min="0" data-circ="${esc(c.id)}" value="${c.flow}" aria-label="Průtok okruhu ${esc(c.id)} v l/min"></td>
+      <td><input type="number" step="0.1" min="0" data-circ="${esc(c.id)}" value="${esc(c.flow)}" aria-label="Průtok okruhu ${esc(c.id)} v l/min"></td>
       <td>${fmt(c.velocity, 2)} m/s</td><td>${fmt(c.UA, 0)} W/K</td><td>${fmt(q, 0)} W</td><td>${tr === null || tr === undefined ? "–" : `${fmt(tr, 1)} °C`}</td></tr>`;
   }
   rows += `<tr><td><b>Celkem</b></td><td></td><td>${fmt(T.area, 1)} m²</td><td>${fmt(T.len, 0)} m</td><td>${fmt(T.feed, 0)} m</td><td><b>${fmt(T.len + T.feed, 0)} m</b></td><td>${fmt(T.vol, 0)} l</td><td></td><td></td><td></td><td><b>${fmt(T.q, 0)} W</b></td><td></td></tr>`;
@@ -784,7 +811,7 @@ function renderDesign() {
     tot.tr += tr; tot.v += v; tot.all += all;
     const Ti = S.Tint[z.id] ?? S.TintAll;
     rows += `<tr><td>${esc(z.label)}</td>
-      <td><input type="number" step="1" data-tint="${esc(z.id)}" value="${Ti}" aria-label="Teplota v místnosti ${esc(z.label)} °C"></td>
+      <td><input type="number" step="1" data-tint="${esc(z.id)}" value="${esc(Ti)}" aria-label="Teplota v místnosti ${esc(z.label)} °C"></td>
       <td>${fmt(tr, 0)}</td><td>${fmt(v, 0)}</td><td>${fmt(q.rooms || 0, 0)}</td><td><b>${fmt(all, 0)}</b></td>
       <td class="muted">${z.floor_area ? fmt(all / z.floor_area, 0) : "–"}</td></tr>`;
   }
@@ -812,6 +839,7 @@ function renderAll() {
   renderTiles(); renderPlans(); renderCharts(); renderRooms(); renderCircuits(); renderLosses(); renderDesign();
 }
 function setIdx(i) {
+  if (!S.result) return;
   S.idx = Math.max(0, Math.min(i, S.result.t_h.length - 1));
   $("timeSlider").value = String(S.idx);
   renderTiles(); renderPlans(); renderRooms(); renderCircuits(); renderLosses();
@@ -829,7 +857,7 @@ async function loadSpec(text, origin) {
   S.flows = {};
   if (saved && saved.params) {
     for (const k of Object.keys(S.defaults)) if (saved.params[k] !== undefined) S.params[k] = saved.params[k];
-    for (const [k, v] of Object.entries(saved.flows || {})) if (S.info.circuits.some((c) => c.id === k)) S.flows[k] = v;
+    for (const [k, v] of Object.entries(saved.flows || {})) if (S.info.circuits.some((c) => c.id === k) && v >= 0) S.flows[k] = Number(v);
   }
   if (saved?.zone && S.info.zones.some((z) => z.id === saved.zone)) S.zone = saved.zone;
   else if (!S.info.zones.some((z) => z.id === S.zone)) S.zone = S.info.zones[0].id;
@@ -838,7 +866,7 @@ async function loadSpec(text, origin) {
   S.q = QTY.some(([k]) => k === saved?.q) ? saved.q : "air";
   S.Te = Number.isFinite(saved?.Te) ? saved.Te : S.info.design?.T_e ?? -15;
   S.TintAll = Number.isFinite(saved?.TintAll) ? saved.TintAll : S.info.design?.T_int ?? 20;
-  S.Tint = Object.fromEntries(Object.entries(saved?.Tint || {}).filter(([k]) => S.info.zones.some((z) => z.id === k)));
+  S.Tint = Object.fromEntries(Object.entries(saved?.Tint || {}).filter(([k, v]) => Number.isFinite(v) && S.info.zones.some((z) => z.id === k)));
   $("d_Te").value = S.Te;
   $("d_Tint").value = S.TintAll;
   $("qtySeg").replaceChildren(...QTY.map(([k, t]) => Object.assign(document.createElement("button"), {
@@ -867,12 +895,12 @@ async function pickSpec(e) {
   if (!f) return;
   const text = await f.text();
   try { JSON.parse(text); } catch { setStatus("error", "Soubor není platný JSON."); return; }
-  try { localStorage.setItem(`${LS}.spec`, text); } catch { /* too big or private mode */ }
   try {
     await loadSpec(text, "file");
+    try { localStorage.setItem(`${LS}.spec`, text); } catch { /* too big or private mode */ }
   } catch (err) {
     console.error(err);
-    setStatus("error", `Soubor nejde načíst: ${String(err.message || err).split("\n").slice(-1)[0]}`);
+    setStatus("error", `Soubor nejde načíst: ${String(err.message || err)}`);
   }
 }
 async function boot() {
@@ -880,7 +908,15 @@ async function boot() {
   drawScale();
   chartT = new LineChart($("chartT"), "°C", 1);
   chartQ = new LineChart($("chartQ"), "kW", 2);
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readTheme(); drawScale(); renderAll(); });
+  const retheme = () => { readTheme(); drawScale(); renderAll(); };
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", retheme);
+  new MutationObserver(retheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  for (const k of SCEN_IDS) $(`s_${k}`).addEventListener(k === "init" ? "change" : "input", changed);
+  $("p_flow_lpm").addEventListener("input", (e) => {
+    if (e.target.hasAttribute("aria-invalid")) return;
+    S.params.flow_lpm = parseFloat(e.target.value);
+    paramsChanged();
+  });
   $("runBtn").addEventListener("click", run);
   $("timeSlider").addEventListener("input", () => setIdx(parseInt($("timeSlider").value, 10)));
   $("qtySeg").addEventListener("click", (e) => {
@@ -892,8 +928,9 @@ async function boot() {
   });
   $("playBtn").addEventListener("click", play);
   $("resetBtn").addEventListener("click", async () => {
-    try { localStorage.removeItem(LS); } catch { /* ignore */ }
-    location.reload();
+    if (!S.specText) return;
+    SAVED = null;
+    try { await loadSpec(S.specText, "reset"); save(); } catch (err) { console.error(err); setStatus("error", String(err.message || err)); }
   });
   $("specFile").addEventListener("change", pickSpec);
   for (const [id, key] of [["d_Te", "Te"], ["d_Tint", "TintAll"]]) {
@@ -910,7 +947,6 @@ async function boot() {
   $("doorsCloseAll").addEventListener("click", () => setAllDoors(false));
   try {
     SAVED = await hotData();
-    await call("boot");
     $("loadText").textContent = "Načítám popis domu…";
     // the house next to the page comes first; a file picked by hand is remembered for when there is none
     let text = null, origin = "site";
@@ -935,15 +971,22 @@ async function boot() {
     try {
       await loadSpec(text, origin);
     } catch (err) {
-      if (origin === "file") { try { localStorage.removeItem(`${LS}.spec`); } catch { /* ignore */ } }
-      throw err;
+      if (!loadSaved()) {
+        if (origin === "file") { try { localStorage.removeItem(`${LS}.spec`); } catch { /* ignore */ } }
+        throw err;
+      }
+      console.error(err); // what this browser kept from before does not fit: start from the defaults
+      SAVED = null;
+      try { localStorage.removeItem(LS); } catch { /* ignore */ }
+      await loadSpec(text, "reset");
+      setStatus("error", "Uložené nastavení nešlo použít, platí výchozí hodnoty.");
     }
     document.body.dataset.ready = "true";
   } catch (err) {
     console.error(err);
     const box = document.querySelector("#overlay .overlay-box");
     box.classList.add("error");
-    box.innerHTML = `<strong>Nepodařilo se spustit výpočet.</strong><span>${String(err.message || err)}</span>`;
+    box.innerHTML = `<strong>Nepodařilo se spustit výpočet.</strong><span>${esc(err.message || err)}</span>`;
     setStatus("error", "Chyba");
   }
 }
