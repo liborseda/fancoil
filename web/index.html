@@ -22,13 +22,32 @@
 
 <main class="layout">
   <aside class="controls" aria-label="Simulation controls">
+    <section class="panel" id="testPanel">
+      <h2>What happens if…</h2>
+      <div class="field">
+        <label for="testKey" class="vh">Input to step</label>
+        <select id="testKey">
+          <option value="Twi">the water inlet temperature</option>
+          <option value="m">the water flow</option>
+          <option value="V">the air flow</option>
+          <option value="Tai">the air inlet temperature</option>
+        </select>
+      </div>
+      <div class="step-row">
+        <label for="testFrom">steps from</label>
+        <span class="num"><input type="number" id="testFrom"></span>
+        <label for="testTo">to</label>
+        <span class="num"><input type="number" id="testTo"></span>
+        <span class="unit" id="testUnit">°C</span>
+      </div>
+      <div class="buttons"><button type="button" class="primary" id="testRun">Run step test</button></div>
+      <p class="hint">Starts in steady state with the other inputs below, steps at 10 s, and stops by itself once heat output and outlet temperatures have settled within 2 %. Max speed gets the answer in seconds.</p>
+    </section>
+
     <section class="panel">
       <h2>Scenarios</h2>
       <div class="presets" id="presets"></div>
-      <div class="preset-status" id="presetStatus" hidden>
-        <span id="presetText"></span>
-        <button type="button" class="link-button" id="presetStop">Stop</button>
-      </div>
+      <p class="hint">A scenario sets its starting state and changes the inputs over time. Pick one, then press Start.</p>
     </section>
 
     <section class="panel">
@@ -101,11 +120,7 @@
     </section>
 
     <section class="panel">
-      <h2>Simulation</h2>
-      <div class="field">
-        <span class="label" id="speedLabel">Speed</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="speedLabel" id="speed"></div>
-      </div>
+      <h2>Model</h2>
       <div class="field">
         <label for="nParcels">Water parcels</label>
         <select id="nParcels">
@@ -121,12 +136,7 @@
         <input type="checkbox" id="ssCorr" checked>
         <label for="ssCorr">Steady-state correction</label>
       </div>
-      <div class="buttons">
-        <button type="button" id="pause">Pause</button>
-        <button type="button" id="reset">Reset</button>
-        <button type="button" id="steady">Steady state</button>
-      </div>
-      <p class="hint">Reset fills the coil with water at the air inlet temperature. Steady state starts from the exact steady profile for the current inputs.</p>
+      <p class="hint">More parcels give a smoother outlet temperature. With the correction, any number of parcels reaches the exact steady state.</p>
     </section>
 
     <section class="panel">
@@ -155,6 +165,23 @@
   </aside>
 
   <section class="stage">
+    <div class="transport-wrap">
+      <div class="transport" id="transport" role="toolbar" aria-label="Simulation" data-status="loading">
+        <button type="button" class="primary play" id="play">▶ Start</button>
+        <div class="menu-wrap">
+          <button type="button" id="resetBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="resetMenu">Reset ▾</button>
+          <div class="menu" id="resetMenu" role="menu" aria-label="Reset to" hidden>
+            <button type="button" role="menuitem" data-reset="cold">Coil at air temperature<span>water and fins at the air inlet temperature</span></button>
+            <button type="button" role="menuitem" data-reset="steady">Steady state<span>the exact profile for the current inputs</span></button>
+          </div>
+        </div>
+        <div class="segmented" role="radiogroup" aria-label="Speed" id="speed"></div>
+        <div class="clock" aria-live="off"><span>time</span> <b id="clock">0:00</b></div>
+        <div class="status" id="status" role="status"><i aria-hidden="true"></i><span id="statusText">Loading…</span></div>
+        <div class="progress" aria-hidden="true"><span id="progress"></span></div>
+      </div>
+    </div>
+
     <div class="tiles" aria-label="Current values">
       <div class="tile hero">
         <div class="tile-label">Heat output</div>
@@ -181,6 +208,7 @@
     <figure class="card coil-card">
       <div class="coil-wrap">
         <canvas id="coil" role="img" aria-label="Coil schematic: water parcels moving through the tube, coloured by temperature"></canvas>
+        <button type="button" class="start-big" id="startBig" hidden>▶ Start<small>or press Space</small></button>
         <div class="overlay" id="overlay">
           <div class="overlay-box">
             <div class="spinner" aria-hidden="true"></div>
@@ -197,6 +225,30 @@
         <p class="caption-text">Inner stripe: water parcels. Outer band: tube and fins, one body cell per parcel slot. Grey means air inlet temperature, red hotter, blue colder.</p>
       </figcaption>
     </figure>
+
+    <section class="card result-card" id="testCard" hidden aria-live="polite">
+      <div class="chart-head">
+        <h3 id="testTitle">Step response</h3>
+        <p class="readout inline" id="testState"></p>
+      </div>
+      <div class="table-scroll">
+        <table class="result-table" id="testTable">
+          <thead><tr><th scope="col"><span class="vh">Signal</span></th><th scope="col">before</th><th scope="col">after</th><th scope="col">change</th><th scope="col">10 % reached</th><th scope="col">63 % reached</th><th scope="col">settled (±2 %)</th><th scope="col">overshoot</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="hint" id="testNote"></p>
+      <p class="hint" id="testFit"></p>
+      <div id="testHistoryWrap" hidden>
+        <div class="history-head"><h4>Earlier tests</h4><button type="button" class="link-button" id="testClear">Clear</button></div>
+        <div class="table-scroll">
+          <table class="result-table" id="testHistory">
+            <thead><tr><th scope="col">step</th><th scope="col">other inputs and model</th><th scope="col">heat output</th><th scope="col">63 % reached</th><th scope="col">settled</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
 
     <div class="charts">
       <figure class="card chart-card">
@@ -284,6 +336,7 @@
       <h3>The model</h3>
       <p>The water in the coil is a train of well-mixed parcels moving through a fixed mesh of tube-and-fin cells. Each parcel exchanges heat with the body cells it overlaps, and the body exchanges heat with the air. Because the parcels move with the water, temperature fronts travel through the tube without being smeared out, even with only a few parcels. Between two parcel shifts the equations are linear and are solved exactly with a matrix exponential.</p>
       <p>The steady-state correction adds a small term to each step so that the model hits the exact steady state of the underlying equations with any number of parcels. Switch it off and try 2 parcels to see the difference.</p>
+      <p>The bar above the coil starts, pauses and resets the simulation; it waits for Start after every reset or scenario. <em>What happens if…</em> runs a step test: it starts in steady state, changes one input at 10 s, stops once the heat output and outlet temperatures have settled within 2 % of their new steady values, and reports when they reached 10 % and 63 % of the change. For a smooth heat-output response it also fits a first-order model with dead time (two-point method at 28 % and 63 %).</p>
       <p>Compare runs a second model next to the first. A conventional finite-volume grid smears temperature fronts (numerical diffusion), so with the same number of cells heat reaches the outlet too early. Try <em>4 parcels vs 4 cells</em> with <em>Cold start</em>.</p>
     </div>
     <div>

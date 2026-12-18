@@ -62,7 +62,17 @@ print(res.Q[-1], res.T_wo[-1])
 
 ## Browser simulator
 
-The page lets you set inputs as clean steps (typed values, slider moves applied on
+A bar above the coil starts, pauses and resets the run (to the coil at air
+temperature, or to the exact steady state), sets the speed up to "Max", and shows
+the simulated time and what is running. Nothing moves until you press Start, and
+scenarios stop at their end. *What happens if…* runs a step test: from steady
+state one input steps at 10 s, the run stops once heat output and outlet
+temperatures have settled within 2 %, and a table reports when each reached 10 %
+and 63 % of its change, when it settled, any overshoot, and a first-order fit
+(gain, time constant, dead time) of the heat output. Earlier tests stay listed for
+comparison.
+
+The page also lets you set inputs as clean steps (typed values, slider moves applied on
 release, fan-speed buttons), start from the exact steady state, see the temperature
 profile along the tube against the exact steady-state profile, and run a second
 model alongside (more or fewer parcels, correction off, or a finite-volume grid).

@@ -4,8 +4,12 @@ const PYODIDE_VERSION = "314.0.8";
 const PYODIDE_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 
 const MAX_HISTORY_S = 1300;
-const SPEEDS = [1, 2, 5, 20, 60];
-const WINDOW_FOR_SPEED = { 1: 120, 2: 180, 5: 300, 20: 600, 60: 1200 };
+const SPEEDS = [1, 2, 5, 20, 60, "max"];
+const WINDOW_FOR_SPEED = { 1: 120, 2: 180, 5: 300, 20: 600, 60: 1200, max: 1200 };
+const CHUNK_S = 1; // longest single engine step, so scenario events land on time
+const TEST_CHUNK_S = 0.2; // finer while a step test runs, so its timings don't depend on the speed
+const LEAD_S = 10; // a step test holds the steady state this long before the step
+const TEST_CAP_S = 1200; // and gives up this long after it
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +19,12 @@ const fmt = {
   K: (t) => (Number.isFinite(t) ? `${t.toFixed(1)} K` : "–"),
   s: (t) => (Number.isFinite(t) ? (t >= 100 ? `${Math.round(t)} s` : `${t.toFixed(1)} s`) : "–"),
 };
+function fmtClock(t) {
+  t = Math.max(0, Math.floor(t + 1e-6));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = String(t % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+const fmtDur = (t) => (!Number.isFinite(t) ? "–" : t < 10 ? `${t.toFixed(1)} s` : t < 100 ? `${Math.round(t)} s` : fmtClock(t));
 
 // ------------------------------------------------------------------ state
 const FAN_SPEEDS = [["Off", 0], ["Low", 250], ["Med", 350], ["High", 450]];
@@ -22,9 +32,12 @@ const CMP_SIZES = { parcels: [2, 4, 8, 12, 20, 40], fvm: [4, 10, 20, 50, 100, 20
 
 const state = {
   m: 100, V: 450, Twi: 60, Tai: 22,
-  speed: 2, N: 20, ss: true, running: true,
+  speed: 2, N: 20, ss: true,
+  status: "loading", // ready (waiting for Start) | running | paused | finished
+  running: false, // status === "running"
+  run: null, // scenario {kind: "scenario", def, t0, base} or step test {kind: "test", key, from, to, ...}
+  note: null, // short message in the status bar: {text, until}
   onRelease: true,
-  preset: null, // {def, t0, base}
   ghost: { kind: "none", n: 4, ss: true },
   ua: null, // {wb_ref, wb_exp, ba_mode, ba_ref, ba_exp, natural}
 };
@@ -35,6 +48,16 @@ let meta = null; // {m_water, cv_air, cp_water}
 let latest = null; // last step: {t, Q, Two, Tao, phase, N, M, Tout, Tw, Tb, Qss, Twoss, Taoss, NTU, r, ghost}
 const history = []; // {t, Q, Two, Tao, Twi, Tai, m, V, Qss, gQ, gTwo, gTao}
 const pending = {}; // slider values waiting for release
+const markers = []; // input changes shown on the time charts: {t, tLast, kind, parts | label}
+const tests = []; // finished step tests, newest first
+let testView = null; // the step test shown in the result card
+const INPUT_INFO = {
+  m: { name: "water flow", unit: "kg/h", digits: 0, short: (v) => `water ${v.toFixed(0)} kg/h` },
+  V: { name: "air flow", unit: "m³/h", digits: 0, short: (v) => `air ${v.toFixed(0)} m³/h` },
+  Twi: { name: "water inlet temperature", unit: "°C", digits: 1, short: (v) => `water in ${v.toFixed(1)} °C` },
+  Tai: { name: "air inlet temperature", unit: "°C", digits: 1, short: (v) => `air in ${v.toFixed(1)} °C` },
+};
+const fmtIn = (k, v) => `${v.toFixed(INPUT_INFO[k].digits)} ${INPUT_INFO[k].unit}`;
 
 // ------------------------------------------------------------------ colour
 function cssVar(name) {
@@ -484,13 +507,13 @@ class TimeChart extends HoverChart {
     if (ghostOn() && o.series.some((s) => s.ghost)) e.push({ label: "comparison model", cls: "dot", color: theme.text2 });
     return e;
   }
-  draw(hist, tEnd, windowS) {
+  draw(hist, tStart, tEnd, marks) {
     this.setLegend(this.legendEntries());
     const ctx = this.frame();
     const { x0, x1, y0, y1 } = this.plot;
     const o = this.opts;
-    const tStart = Math.max(0, tEnd - windowS);
-    const tSpan = tEnd - tStart > 1 ? tEnd - tStart : windowS;
+    const tSpan = Math.max(1, tEnd - tStart);
+    const ms = (marks || []).filter((mk) => mk.t >= tStart - 1e-9 && mk.t <= tEnd + 1e-9).sort((a, b) => a.t - b.t);
     let first = hist.findIndex((d) => d.t >= tStart);
     if (first < 0) first = hist.length;
     const vis = hist.slice(Math.max(0, first - 1));
@@ -520,6 +543,13 @@ class TimeChart extends HoverChart {
 
     ctx.save();
     ctx.beginPath(); ctx.rect(x0, y0 - 4, x1 - x0 + 2, y1 - y0 + 8); ctx.clip();
+    for (const mk of ms) {
+      lineStyle(ctx, "thin", theme.axis);
+      if (mk.kind === "settled") ctx.setLineDash([3, 3]);
+      const x = Math.round(X(mk.t)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
+    }
+    ctx.setLineDash([]);
     if (Number.isFinite(refVal)) {
       lineStyle(ctx, "ref", theme.text2);
       ctx.beginPath(); ctx.moveTo(x0, Y(refVal)); ctx.lineTo(x1, Y(refVal)); ctx.stroke();
@@ -544,6 +574,27 @@ class TimeChart extends HoverChart {
       const labels = o.series.map((s) => ({ y: Y(last[s.key]), text: `${o.value(last[s.key])} ${s.short}`.trim(), strong: !s.thin }));
       if (Number.isFinite(refVal)) labels.push({ y: Y(refVal), text: `${o.value(refVal)} ${o.ref.short}`, strong: false });
       this.endLabels(ctx, labels);
+    }
+    if (o.markLabels && ms.length) {
+      ctx.font = `12px ${FONT}`;
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      const rows = [-Infinity, -Infinity, -Infinity]; // labels that would collide stack in up to three rows
+      for (const mk of ms) {
+        const label = markerLabel(mk), w = ctx.measureText(label).width, xm = X(mk.t);
+        let x = xm + 5;
+        if (x + w > x1) x = xm - 5 - w;
+        const row = rows.findIndex((r) => x >= r + 8);
+        if (row < 0 || x < x0) continue;
+        const y = y0 + row * 18;
+        ctx.fillStyle = theme.surface;
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x - 3, y, w + 6, 17);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = theme.text2;
+        ctx.fillText(label, x, y + 2);
+        rows[row] = x + w;
+      }
     }
 
     if (this.hoverX !== null && this.hoverX >= x0 && this.hoverX <= x1 && vis.length) {
@@ -742,7 +793,7 @@ function makeCharts() {
   chartQ = new TimeChart($("chartQ"), $("tipQ"), $("legendQ"), {
     series: [{ key: "Q", label: "heat output", short: "", color: "s1", ghost: "gQ" }],
     ref: { key: "Qss", label: "steady state for current inputs", short: "steady" },
-    zero: true, minSpan: 200,
+    zero: true, minSpan: 200, markLabels: true,
     tick: (v) => (Math.abs(v) >= 10000 ? `${(v / 1000).toFixed(0)}K` : v.toLocaleString("en-US")),
     value: (v) => fmt.W(v),
   });
@@ -791,68 +842,390 @@ function record(d) {
   if (n >= 2 && d.t - history[n - 2].t < 0.1) history[n - 1] = row;
   else history.push(row);
   while (history.length && history[0].t < d.t - MAX_HISTORY_S) history.shift();
+  while (markers.length && history.length && markers[0].t < history[0].t) markers.shift();
 }
 function restart(fn) {
   fn();
   history.length = 0;
+  markers.length = 0;
   snapshot();
   record(latest);
 }
 const resetCoil = (T0) => restart(() => sim.rebuild(state.N, state.ss, T0));
 const resetSteady = () => restart(() => sim.reset_steady(state.m, state.V, state.Twi, state.Tai));
 
-// ------------------------------------------------------------------ presets
-const PRESETS = [
+// ------------------------------------------------------------------ playback: status, scenarios, step tests
+function setStatus(s) {
+  state.status = s;
+  state.running = s === "running";
+  syncTransport();
+}
+function play() {
+  if (!sim || !latest) return;
+  if (state.status === "finished") state.run = null; // carry on freely from the end of the run
+  setStatus("running");
+}
+const togglePlay = () => (state.running ? setStatus("paused") : play());
+function say(text) {
+  state.note = { text, until: performance.now() + 7000 };
+  syncTransport();
+}
+const runName = (r) => (r.kind === "scenario" ? r.def.label : "Step test");
+// End the scenario or step test in progress; the coil keeps its state. With a reason
+// (the user took over), a finished run stays on the charts until Continue or a reset.
+function cancelRun(why) {
+  const r = state.run;
+  if (!r || (why && r.done)) return;
+  state.run = null;
+  if (r.done) return;
+  if (r.kind === "test") { r.cancelled = true; renderTest(); }
+  if (why) say(`${runName(r)} ${state.status === "ready" ? "cleared" : "stopped"}: ${why}.`);
+}
+function cancelTest(why) {
+  if (state.run && state.run.kind === "test") cancelRun(why);
+}
+function finishRun(text) {
+  state.run.done = true;
+  state.run.endText = text;
+  setStatus("finished");
+}
+function resetTo(kind) {
+  cancelRun();
+  for (const k of Object.keys(pending)) delete pending[k];
+  if (kind === "steady") resetSteady(); else resetCoil(state.Tai);
+  setStatus("ready");
+  syncControls();
+}
+function noteChange(k, v) {
+  if (!latest || latest.t <= 1e-9) return; // nothing to mark before the run has started
+  const t = latest.t, text = INPUT_INFO[k].short(v);
+  const last = markers[markers.length - 1];
+  // a slider drag or a ramp keeps updating one marker; changes at the same moment share one
+  if (last && last.parts && ((k in last.parts && t - last.tLast < 1.5) || t - last.t < 0.05)) {
+    last.parts[k] = text;
+    last.tLast = t;
+    return;
+  }
+  markers.push({ t, tLast: t, kind: "change", parts: { [k]: text } });
+}
+const markerLabel = (mk) => mk.label ?? Object.values(mk.parts).join(", ");
+
+const SCENARIOS = [
   {
-    id: "paper", label: "Paper demo", reset: 30, speed: 5, duration: 200, publishedUA: true,
+    id: "paper", label: "Paper demo", start: 30, speed: 5, duration: 200, events: [50, 100, 160, 170], publishedUA: true,
     text: "Dostál & Havlena (2021) demo: flow step, inlet step, fan ramp",
     at: (t) => ({ m: t < 50 ? 100 : 75, Twi: t < 100 ? 60 : 70, V: t < 160 ? 450 : t < 170 ? 450 - 20 * (t - 160) : 250, Tai: 30 }),
   },
   {
-    id: "cold", label: "Cold start", reset: 20, speed: 2, duration: 90,
+    id: "cold", label: "Cold start", start: 20, speed: 2, duration: 90,
     text: "Hot water reaches a cold coil",
     at: () => ({ m: 100, V: 350, Twi: 70, Tai: 20 }),
   },
   {
-    id: "valve", label: "Valve closes", speed: 5, duration: 230,
-    text: "Water stops for two minutes",
+    id: "valve", label: "Valve closes", start: "steady", speed: 5, duration: 230, events: [10, 130],
+    text: "From steady state, the water stops for two minutes",
     at: (t, b) => ({ m: t >= 10 && t < 130 ? 0 : b.m || 100 }),
   },
   {
-    id: "fan", label: "Fan off", speed: 5, duration: 230,
-    text: "Fan stops for two minutes",
+    id: "fan", label: "Fan off", start: "steady", speed: 5, duration: 230, events: [10, 130],
+    text: "From steady state, the fan stops for two minutes",
     at: (t, b) => ({ V: t >= 10 && t < 130 ? 0 : b.V || 450 }),
   },
   {
-    id: "low", label: "Low water flow", speed: 5, duration: 300,
-    text: "Water flow drops to 15 kg/h",
-    at: (t, b) => ({ m: t >= 10 ? 15 : b.m }),
+    id: "low", label: "Low water flow", start: "steady", speed: 5, duration: 300, events: [10],
+    text: "From steady state, the water flow drops to 15 kg/h",
+    at: (t, b) => ({ m: t >= 10 ? 15 : b.m || 100 }),
   },
 ];
-
-function startPreset(def) {
+function loadScenario(def) {
+  cancelRun();
   for (const k of Object.keys(pending)) delete pending[k];
   if (def.publishedUA && !uaIsPublished()) applyUA({ ...uaDefaults });
-  if (def.reset !== undefined) {
-    state.Tai = def.at(0).Tai ?? state.Tai;
-    resetCoil(def.reset);
-  }
-  state.preset = { def, t0: latest.t, base: { m: state.m, V: state.V, Twi: state.Twi, Tai: state.Tai } };
+  const base = { m: state.m, V: state.V, Twi: state.Twi, Tai: state.Tai };
+  Object.assign(state, def.at(0, base));
+  if (def.start === "steady") resetSteady(); else resetCoil(def.start);
+  state.run = { kind: "scenario", def, t0: latest.t, base };
   setSpeed(def.speed);
-  state.running = true;
-  applyPreset();
+  setStatus("ready");
   syncControls();
 }
-function stopPreset() {
-  state.preset = null;
-  syncControls();
+
+// inputs the run prescribes at the current time
+function applyRun() {
+  const r = state.run;
+  if (!r || r.done || !latest) return;
+  const t = latest.t + 1e-6;
+  const target = r.kind === "scenario" ? r.def.at(Math.min(t - r.t0, r.def.duration), r.base) : { [r.key]: t < r.tStep ? r.from : r.to };
+  for (const [k, v] of Object.entries(target)) {
+    if (state[k] === v) continue;
+    state[k] = v;
+    if (r.kind === "scenario") noteChange(k, v);
+    else markers.push({ t: latest.t, kind: "step", label: `step: ${INPUT_INFO[k].short(v)}` });
+  }
 }
-function applyPreset() {
-  const pr = state.preset;
-  if (!pr) return;
-  const t = latest.t - pr.t0;
-  Object.assign(state, pr.def.at(t, pr.base));
-  if (t >= pr.def.duration) state.preset = null;
+// times at which the run changes something; engine steps end exactly there
+function runEvents(r) {
+  if (r.kind === "scenario") return [...(r.def.events || []), r.def.duration].map((e) => r.t0 + e);
+  return [r.tStep, r.tStep + TEST_CAP_S];
+}
+const testRunning = () => state.run && !state.run.done && state.run.kind === "test";
+function advance(dt) {
+  while (dt > 1e-9 && state.running) {
+    const r = state.run;
+    let h = Math.min(dt, testRunning() ? TEST_CHUNK_S : CHUNK_S);
+    if (r && !r.done) for (const e of runEvents(r)) if (e > latest.t + 1e-6) h = Math.min(h, e - latest.t);
+    applyRun();
+    stepSim(h);
+    dt -= h;
+    afterStep();
+  }
+}
+function afterStep() {
+  const r = state.run;
+  if (!r || r.done) return;
+  const t = latest.t;
+  if (r.kind === "scenario") {
+    if (t - r.t0 >= r.def.duration - 1e-6) finishRun(`${r.def.label} finished`);
+    return;
+  }
+  if (t <= r.tStep + 1e-6) return;
+  if (!r.after) {
+    r.after = { Q: latest.Qss, Two: latest.Twoss, Tao: latest.Taoss };
+    r.tracks = makeTracks(r);
+  }
+  const ts = t - r.tStep;
+  let settled = true;
+  for (const tr of r.tracks) {
+    updateTrack(tr, ts, latest[tr.key]);
+    if (ts - tr.lastOut < Math.max(10, 0.15 * ts)) settled = false;
+  }
+  if (settled) finishTest(r, true);
+  else if (ts >= TEST_CAP_S - 1e-6) finishTest(r, false);
+}
+
+// step test: one input steps, the response is followed until it has settled
+const TRACKS = [
+  { key: "Q", label: "Heat output", floor: 2, val: (v) => fmt.W(v), diff: (v) => signed(v, (x) => `${Math.round(x).toLocaleString("en-US")} W`) },
+  { key: "Two", label: "Water outlet", floor: 0.05, val: (v) => fmt.C(v), diff: (v) => signed(v, fmt.K) },
+  { key: "Tao", label: "Air outlet", floor: 0.05, val: (v) => fmt.C(v), diff: (v) => signed(v, fmt.K) },
+];
+const LEVELS = [0.1, 0.283, 0.632];
+function makeTracks(r) {
+  return TRACKS.filter((s) => Number.isFinite(r.before[s.key]) && Number.isFinite(r.after[s.key])).map((s) => {
+    const x0 = r.before[s.key], x1 = r.after[s.key], d = x1 - x0;
+    return {
+      key: s.key, x0, x1, d, band: Math.max(0.02 * Math.abs(d), s.floor), meaningful: Math.abs(d) > s.floor,
+      tPrev: 0, fPrev: 0, cross: {}, peak: 0, first: null, lastOut: 0,
+    };
+  });
+}
+function updateTrack(tr, ts, x) {
+  if (!Number.isFinite(x)) return;
+  if (Math.abs(x - tr.x1) > tr.band) tr.lastOut = ts;
+  if (!tr.meaningful) return;
+  const f = (x - tr.x0) / tr.d; // fraction of the change reached
+  if (tr.first === null) tr.first = f;
+  for (const lv of LEVELS) {
+    if (tr.cross[lv] === undefined && f >= lv) tr.cross[lv] = tr.tPrev + ((lv - tr.fPrev) / (f - tr.fPrev)) * (ts - tr.tPrev);
+  }
+  tr.peak = Math.max(tr.peak, f);
+  tr.tPrev = ts;
+  tr.fPrev = f;
+}
+const clampInput = (k, v) => Math.min(+inputs[k].range.max, Math.max(+inputs[k].range.min, v));
+const stepText = (r) => `${INPUT_INFO[r.key].name} ${fmtIn(r.key, r.from)} → ${fmtIn(r.key, r.to)}`;
+function conditionsText(key) {
+  const parts = ["m", "V", "Twi", "Tai"].filter((k) => k !== key).map((k) => INPUT_INFO[k].short(state[k]));
+  parts.push(`${state.N} parcels${state.ss ? "" : ", no correction"}`, uaIsPublished() ? "published UA" : "own UA");
+  return parts.join(" · ");
+}
+function testDefaults(key) {
+  const from = state[key], hi = +inputs[key].range.max;
+  let to;
+  if (key === "m") to = from >= 60 ? from - 50 : from + 50;
+  else if (key === "V") to = from >= 350 ? 250 : 450;
+  else if (key === "Twi") to = from + 10 <= hi ? from + 10 : from - 10;
+  else to = from + 4 <= hi ? from + 4 : from - 4;
+  return [from, clampInput(key, to)];
+}
+function syncTestFields(fresh) {
+  const key = $("testKey").value, inp = inputs[key], info = INPUT_INFO[key];
+  const from = $("testFrom"), to = $("testTo");
+  for (const el of [from, to]) { el.min = inp.range.min; el.max = inp.range.max; el.step = inp.range.step; }
+  $("testUnit").textContent = info.unit;
+  if (fresh) {
+    const [a, b] = testDefaults(key);
+    from.value = a.toFixed(info.digits);
+    to.value = b.toFixed(info.digits);
+  }
+  const a = parseFloat(from.value), b = parseFloat(to.value);
+  $("testRun").disabled = !sim || !Number.isFinite(a) || !Number.isFinite(b) || clampInput(key, a) === clampInput(key, b);
+}
+function startTest() {
+  const key = $("testKey").value;
+  const from = clampInput(key, parseFloat($("testFrom").value)), to = clampInput(key, parseFloat($("testTo").value));
+  if (!sim || !Number.isFinite(from) || !Number.isFinite(to) || from === to) { syncTestFields(false); return; }
+  cancelRun();
+  for (const k of Object.keys(pending)) delete pending[k];
+  state[key] = from;
+  resetSteady();
+  testView = state.run = {
+    kind: "test", key, from, to, t0: latest.t, tStep: latest.t + LEAD_S,
+    before: { Q: latest.Qss, Two: latest.Twoss, Tao: latest.Taoss }, after: null, tracks: [],
+    conditions: conditionsText(key),
+  };
+  syncControls();
+  setStatus("running"); // not play(): from "finished" that would drop the new run
+  renderTest();
+}
+function finishTest(r, settled) {
+  r.settled = settled;
+  r.settleT = Math.max(0, ...r.tracks.map((tr) => tr.lastOut));
+  if (settled) markers.push({ t: r.tStep + r.settleT, kind: "settled", label: "settled" });
+  const q = r.tracks.find((tr) => tr.key === "Q");
+  tests.unshift({
+    r, step: stepText(r), conditions: r.conditions, q: `${fmt.W(r.before.Q)} → ${fmt.W(r.after.Q)}`,
+    t63: q && q.meaningful ? fmtDur(q.cross[0.632]) : "–", settle: settled ? fmtDur(r.settleT) : `> ${fmtDur(TEST_CAP_S)}`,
+  });
+  if (tests.length > 8) tests.pop();
+  finishRun(settled ? `Step test settled ${fmtDur(r.settleT)} after the step` : `Step test stopped: not settled within ${fmtDur(TEST_CAP_S)}`);
+  renderTest();
+}
+function gainText(r, q) {
+  const K = q.d / (r.to - r.from);
+  const unit = r.key === "m" ? "W per kg/h" : r.key === "V" ? "W per m³/h" : "W/K";
+  const digits = Math.abs(K) >= 100 ? 0 : Math.abs(K) >= 10 ? 1 : 2;
+  return `${K.toFixed(digits).replace("-", "−")} ${unit}`;
+}
+function tableRow(body, cells, cls) {
+  const tr = document.createElement("tr");
+  cells.forEach((c, i) => {
+    const td = document.createElement("td");
+    td.textContent = c;
+    if (cls && cls[i]) td.className = cls[i];
+    tr.appendChild(td);
+  });
+  body.appendChild(tr);
+}
+function renderTest() {
+  const r = testView, card = $("testCard");
+  card.hidden = !r;
+  if (!r) return;
+  const open = !r.done && !r.cancelled;
+  $("testTitle").textContent = `Step response: ${stepText(r)}`;
+  $("testState").textContent = r.cancelled ? "cancelled before it settled"
+    : r.done ? (r.settled ? `settled ${fmtDur(r.settleT)} after the step` : `not settled within ${fmtDur(TEST_CAP_S)}`)
+    : r.after ? "waiting for everything to settle…" : `steady state; the step comes at ${fmtClock(LEAD_S)}`;
+  const body = $("testTable").tBodies[0];
+  body.replaceChildren();
+  const wait = open ? "…" : "–";
+  for (const s of TRACKS) {
+    const x0 = r.before[s.key], x1 = r.after ? r.after[s.key] : NaN;
+    if (!Number.isFinite(x0) && r.after && !Number.isFinite(x1)) continue; // air outlet with the fan off throughout
+    const tr = r.tracks.find((x) => x.key === s.key);
+    const cells = [s.label, s.val(x0), r.after ? s.val(x1) : wait, r.after ? s.diff(x1 - x0) : wait];
+    if (tr && tr.meaningful) {
+      cells.push(tr.cross[0.1] !== undefined ? fmtDur(tr.cross[0.1]) : wait);
+      cells.push(tr.cross[0.632] !== undefined ? fmtDur(tr.cross[0.632]) : wait);
+      cells.push(r.done ? (r.settled ? fmtDur(tr.lastOut) : `> ${fmtDur(TEST_CAP_S)}`) : wait);
+      cells.push(tr.peak > 1.02 ? `${Math.round((tr.peak - 1) * 100)} %` : open ? "…" : r.done ? "none" : "–");
+    } else cells.push(...(r.after || !open ? ["–", "–", "–", "–"] : ["…", "…", "…", "…"]));
+    tableRow(body, cells, cells.map((c) => (c === "…" ? "pending" : "")));
+  }
+  $("testNote").textContent = `Other inputs and model: ${r.conditions}. Times are counted from the step.`;
+  let fit = "";
+  const q = r.tracks.find((x) => x.key === "Q");
+  if (r.done && q && q.meaningful) {
+    if (q.first !== null && q.first >= 0.2) {
+      const jump = signed(q.first * q.d, (x) => `${Math.round(x).toLocaleString("en-US")} W`);
+      fit = `The heat output jumps ${jump} at once, because the heat-transfer coefficients change with the flow, and then creeps to its new value; a first-order fit would mislead.`;
+    } else if (q.peak > 1.05) fit = `The heat output overshoots its new steady value by ${Math.round((q.peak - 1) * 100)} % of the change, so a first-order fit would mislead.`;
+    else if (q.cross[0.283] !== undefined && q.cross[0.632] !== undefined) {
+      const tau = 1.5 * (q.cross[0.632] - q.cross[0.283]);
+      const theta = Math.max(0, q.cross[0.632] - tau);
+      fit = `First-order fit of the heat output: gain ${gainText(r, q)}, time constant ${fmtDur(tau)}, dead time ${fmtDur(theta)}.`;
+    }
+  }
+  $("testFit").textContent = fit;
+  const prev = tests.filter((x) => x.r !== r);
+  $("testHistoryWrap").hidden = !prev.length;
+  const hb = $("testHistory").tBodies[0];
+  hb.replaceChildren();
+  for (const x of prev) tableRow(hb, [x.step, x.conditions, x.q, x.t63, x.settle]);
+}
+
+// the bar above the coil
+function syncTransport() {
+  const st = state.status, r = state.run;
+  $("transport").dataset.status = st;
+  $("play").textContent = { running: "❚❚ Pause", paused: "▶ Resume", finished: "▶ Continue" }[st] ?? "▶ Start";
+  $("startBig").hidden = st !== "ready";
+  let text;
+  if (state.note && state.note.until > performance.now()) text = state.note.text;
+  else {
+    state.note = null;
+    let what = "";
+    if (r && !r.done) {
+      if (r.kind === "scenario") what = r.def.label;
+      else what = latest && latest.t < r.tStep - 1e-6 ? `Step test · steady until ${fmtClock(r.tStep)}` : "Step test · waiting to settle";
+    }
+    if (st === "loading") text = "Loading…";
+    else if (st === "ready") text = what ? `${what} loaded · press Start` : "Ready · press Start";
+    else if (st === "running") text = what ? `Running · ${what}` : "Running";
+    else if (st === "paused") text = what ? `Paused · ${what}` : "Paused";
+    else text = (r && r.endText) || "Finished";
+  }
+  $("statusText").textContent = text;
+  if (latest) $("clock").textContent = r && r.kind === "scenario" ? `${fmtClock(latest.t - r.t0)} / ${fmtClock(r.def.duration)}` : fmtClock(latest.t);
+  $("progress").style.width = r && r.kind === "scenario" && latest ? `${Math.min(100, ((latest.t - r.t0) / r.def.duration) * 100)}%` : "0";
+}
+function chartRange() {
+  const t = latest.t, r = state.run;
+  if (r && r.kind === "scenario") return [r.t0, Math.max(t, r.t0 + r.def.duration)];
+  if (r && r.kind === "test") return [r.t0, Math.max(t, r.tStep + 50)];
+  const t0 = Math.max(history.length ? history[0].t : 0, t - WINDOW_FOR_SPEED[state.speed]);
+  return [t0, Math.max(t, t0 + 30)];
+}
+function bindResetMenu() {
+  const btn = $("resetBtn"), menu = $("resetMenu");
+  const items = [...menu.querySelectorAll("[data-reset]")];
+  const open = (on) => {
+    menu.hidden = !on;
+    btn.setAttribute("aria-expanded", String(on));
+    if (on) items[0].focus();
+  };
+  btn.addEventListener("click", () => open(menu.hidden));
+  document.addEventListener("click", (e) => { if (!menu.hidden && !e.target.closest(".menu-wrap")) open(false); });
+  menu.addEventListener("keydown", (e) => {
+    const i = items.indexOf(document.activeElement);
+    if (e.key === "Escape") { open(false); btn.focus(); }
+    else if (e.key === "ArrowDown") items[(i + 1) % items.length].focus();
+    else if (e.key === "ArrowUp") items[(i - 1 + items.length) % items.length].focus();
+    else return;
+    e.preventDefault();
+  });
+  for (const b of items) b.addEventListener("click", () => { open(false); resetTo(b.dataset.reset); });
+}
+function bindTest() {
+  $("testKey").addEventListener("change", () => syncTestFields(true));
+  for (const id of ["testFrom", "testTo"]) {
+    $(id).addEventListener("input", () => syncTestFields(false));
+    $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") startTest(); });
+  }
+  $("testRun").addEventListener("click", startTest);
+  $("testClear").addEventListener("click", () => {
+    const keep = tests.filter((x) => x.r === testView);
+    tests.length = 0;
+    tests.push(...keep);
+    renderTest();
+  });
+}
+function onSpace(e) {
+  if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest && e.target.closest("input, select, textarea, button, summary, a")) return;
+  if (!sim || !latest) return;
+  e.preventDefault();
+  togglePlay();
 }
 
 // ------------------------------------------------------------------ controls
@@ -867,9 +1240,12 @@ function applyInput(k, v) {
   if (!Number.isFinite(v)) { syncControls(); return; }
   v = Math.min(+inp.range.max, Math.max(+inp.range.min, v));
   delete pending[k];
-  state[k] = v;
-  if (state.preset) state.preset = null;
-  if (!state.running && sim) snapshot();
+  if (v !== state[k]) {
+    cancelRun(`you changed the ${INPUT_INFO[k].name}`);
+    state[k] = v;
+    noteChange(k, v);
+    if (!state.running && sim) snapshot();
+  }
   syncControls();
 }
 function syncControls() {
@@ -881,14 +1257,8 @@ function syncControls() {
     inp.num.classList.toggle("pending", isPending);
   }
   for (const b of $("fanSpeeds").children) b.setAttribute("aria-checked", Math.abs(state.V - +b.dataset.v) < 0.5 ? "true" : "false");
-  $("pause").textContent = state.running ? "Pause" : "Resume";
-  for (const b of $("presets").children) b.setAttribute("aria-pressed", state.preset && state.preset.def.id === b.dataset.id ? "true" : "false");
-  const ps = $("presetStatus");
-  if (state.preset && latest) {
-    ps.hidden = false;
-    const t = Math.min(state.preset.def.duration, latest.t - state.preset.t0);
-    $("presetText").textContent = `${state.preset.def.text} · ${Math.round(t)} / ${state.preset.def.duration} s`;
-  } else ps.hidden = true;
+  const sc = state.run && state.run.kind === "scenario" ? state.run.def.id : null;
+  for (const b of $("presets").children) b.setAttribute("aria-pressed", sc === b.dataset.id ? "true" : "false");
   const hints = [];
   if (state.V > 0 && (state.V < 250 || state.V > 450)) hints.push("Air flow is outside the fitted 250–450 m³/h; the heat-transfer extension applies.");
   if (state.Twi < state.Tai) hints.push("Cooling: dry coil only, condensation isn't modelled.");
@@ -900,10 +1270,11 @@ function syncControls() {
 }
 function setSpeed(v) {
   state.speed = v;
-  for (const b of $("speed").children) b.setAttribute("aria-checked", +b.dataset.v === v ? "true" : "false");
+  for (const b of $("speed").children) b.setAttribute("aria-checked", b.dataset.v === String(v) ? "true" : "false");
 }
 function setMain(N, ss) {
   if (N === state.N && ss === state.ss) return;
+  cancelTest("you changed the model");
   state.N = N;
   state.ss = ss;
   sim.resample(N, ss);
@@ -972,6 +1343,7 @@ function setUAValue(k, v) {
   const inp = uaInputs[k];
   if (!Number.isFinite(v)) { syncUA(); return; }
   v = Math.min(+inp.num.max, Math.max(+inp.num.min, v));
+  cancelTest("you changed the heat transfer");
   applyUA({ ...state.ua, [k]: v });
 }
 function syncUA() {
@@ -996,8 +1368,16 @@ function bindUA() {
     inp.num.addEventListener("change", () => setUAValue(k, parseFloat(inp.num.value)));
     inp.num.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.num.blur(); });
   }
-  for (const b of $("baMode").children) b.addEventListener("click", () => applyUA({ ...state.ua, ba_mode: b.dataset.v }));
-  $("uaReset").addEventListener("click", () => applyUA({ ...uaDefaults }));
+  for (const b of $("baMode").children) b.addEventListener("click", () => {
+    if (b.dataset.v === state.ua.ba_mode) return;
+    cancelTest("you changed the heat transfer");
+    applyUA({ ...state.ua, ba_mode: b.dataset.v });
+  });
+  $("uaReset").addEventListener("click", () => {
+    if (uaIsPublished()) return;
+    cancelTest("you changed the heat transfer");
+    applyUA({ ...uaDefaults });
+  });
 }
 function updateUANow() {
   if (!latest || !state.ua) return;
@@ -1034,26 +1414,28 @@ function bindControls() {
     const b = document.createElement("button");
     b.type = "button";
     b.setAttribute("role", "radio");
-    b.dataset.v = v;
-    b.textContent = `${v}×`;
+    b.dataset.v = String(v);
+    b.textContent = v === "max" ? "Max" : `${v}×`;
+    b.title = v === "max" ? "As fast as your browser can compute" : `${v}× real time`;
     b.addEventListener("click", () => setSpeed(v));
     sp.appendChild(b);
   }
   setSpeed(state.speed);
   const pr = $("presets");
-  for (const def of PRESETS) {
+  for (const def of SCENARIOS) {
     const b = document.createElement("button");
     b.type = "button";
     b.dataset.id = def.id;
     b.textContent = def.label;
     b.title = def.text;
-    b.addEventListener("click", () => startPreset(def));
+    b.addEventListener("click", () => loadScenario(def));
     pr.appendChild(b);
   }
-  $("presetStop").addEventListener("click", stopPreset);
-  $("pause").addEventListener("click", () => { state.running = !state.running; syncControls(); });
-  $("reset").addEventListener("click", () => { stopPreset(); resetCoil(state.Tai); });
-  $("steady").addEventListener("click", () => { stopPreset(); resetSteady(); });
+  $("play").addEventListener("click", togglePlay);
+  $("startBig").addEventListener("click", play);
+  bindResetMenu();
+  bindTest();
+  document.addEventListener("keydown", onSpace);
   $("nParcels").addEventListener("change", (e) => setMain(+e.target.value, state.ss));
   $("ssCorr").addEventListener("change", (e) => setMain(state.N, e.target.checked));
   $("cmpKind").addEventListener("change", (e) => setGhost(e.target.value, state.ghost.n, state.ghost.ss));
@@ -1076,7 +1458,7 @@ function bindControls() {
   setEnabled(false);
 }
 function setEnabled(on) {
-  for (const el of document.querySelectorAll(".controls button, .controls select, .controls input")) el.disabled = !on;
+  for (const el of document.querySelectorAll(".controls button, .controls select, .controls input, .transport button")) el.disabled = !on;
 }
 
 // ------------------------------------------------------------------ readouts
@@ -1149,15 +1531,23 @@ function frame(now) {
   lastFrame = now;
   if (sim && latest) {
     if (state.running) {
-      applyPreset();
-      stepSim(realDt * state.speed);
+      if (state.speed === "max") {
+        const t0 = performance.now();
+        do advance(testRunning() ? TEST_CHUNK_S : CHUNK_S); while (state.running && performance.now() - t0 < 12);
+      } else advance(realDt * state.speed);
     }
     const devs = [Math.abs(state.Twi - state.Tai), ...latest.Tw.map((t) => Math.abs(t - state.Tai)), ...latest.Tb.map((t) => Math.abs(t - state.Tai))];
     updateScale(Math.max(...devs.filter(Number.isFinite)));
-    if (frameNo % 6 === 0) { syncControls(); updateTiles(); updateUANow(); }
-    const windowS = WINDOW_FOR_SPEED[state.speed];
-    chartQ.draw(history, latest.t, windowS);
-    chartT.draw(history, latest.t, windowS);
+    if (frameNo % 6 === 0) {
+      syncControls();
+      syncTransport();
+      updateTiles();
+      updateUANow();
+      if (testView && !testView.done && !testView.cancelled) renderTest();
+    }
+    const [t0, t1] = chartRange();
+    chartQ.draw(history, t0, t1, markers);
+    chartT.draw(history, t0, t1, markers);
     chartP.draw(latest);
     chartUw.draw(uaCurves, latest);
     chartUa.draw(uaCurves, latest);
@@ -1198,6 +1588,8 @@ async function boot() {
     record(latest);
     $("overlay").hidden = true;
     setEnabled(true);
+    setStatus("ready");
+    syncTestFields(true);
     syncControls();
     syncCompare();
     updateTiles();
@@ -1220,5 +1612,6 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
 makeCharts();
 bindControls();
 syncControls();
+syncTransport();
 requestAnimationFrame(frame);
 boot();
