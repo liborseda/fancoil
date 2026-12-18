@@ -13,15 +13,14 @@ async function boot() {
   await py.loadPackage("numpy");
   progress("Načítám fancoil…");
   const base = new URL(".", self.location.href);
-  const manifest = await (await fetch(new URL("py/manifest.json", base))).json();
+  const r = await fetch(new URL("py/bundle.json", base));
+  if (!r.ok) throw new Error(`nelze stáhnout py/bundle.json (${r.status})`);
+  const { files } = await r.json();
   const root = "/home/pyodide/fcweb";
-  py.FS.mkdirTree(`${root}/fancoil`);
-  await Promise.all(manifest.files.map(async (f) => {
-    const r = await fetch(new URL(`py/${f}`, base));
-    if (!r.ok) throw new Error(`nelze stáhnout py/${f} (${r.status})`);
+  for (const [f, text] of Object.entries(files)) {
     py.FS.mkdirTree(`${root}/${f.split("/").slice(0, -1).join("/")}`);
-    py.FS.writeFile(`${root}/${f}`, await r.text());
-  }));
+    py.FS.writeFile(`${root}/${f}`, text);
+  }
   py.runPython(`import sys\nif "${root}" not in sys.path: sys.path.insert(0, "${root}")`);
   mod = py.pyimport("house_web");
 }

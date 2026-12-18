@@ -1,10 +1,18 @@
-"""Assemble the static site: the page, the bridge module and the fancoil sources.
+"""Assemble the static sites.
 
-    python web/build_site.py [output_dir]      (default: _site)
+    python web/build_site.py [output_dir]                       (default: _site)
+    python web/build_site.py --house output_dir [house.json]
 
-The browser loads Pyodide from a CDN, then fetches py/manifest.json and writes
-the listed Python files into its virtual file system before importing fancoil.
-Package data (the radiator catalogue) is left out: the page does not use it.
+The first is the public fan-coil page: the page, the bridge module and the
+fancoil sources. The browser loads Pyodide from a CDN, then fetches
+py/manifest.json and writes the listed Python files into its virtual file
+system before importing fancoil. Package data (the radiator catalogue) is left
+out: the page does not use it.
+
+The second is the house page (house.html as index.html) with the same sources
+bundled into one file, py/bundle.json, and optionally the house description as
+data/dum.json. It is not part of the public site: a house is private, so host
+it where only its owner can open it.
 """
 
 import json
@@ -15,34 +23,57 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 PKG = ROOT / "src" / "fancoil"
+PUBLIC_URL = "https://liborseda.github.io/fancoil/"
+
+
+def _sources() -> dict:
+    """Python sources the pages need: {path in the virtual file system: text}."""
+    files = {}
+    for src in sorted(PKG.rglob("*.py")):  # the package and its subpackages (core)
+        rel = src.relative_to(PKG).as_posix()
+        if "__pycache__" in rel:
+            continue
+        files[f"fancoil/{rel}"] = src.read_text()
+    for name in ("fancoil_web.py", "house_web.py"):
+        files[name] = (WEB / name).read_text()
+    return files
 
 
 def build(out: Path) -> None:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    for name in ("index.html", "style.css", "app.js", "house.html", "house.css", "house.js", "house_worker.js"):
+    for name in ("index.html", "style.css", "app.js"):
         shutil.copy2(WEB / name, out / name)
-    data = WEB / "data"  # optional house description(s) for house.html, e.g. data/dum.json
-    if data.is_dir():
-        shutil.copytree(data, out / "data")
     py = out / "py"
-    (py / "fancoil").mkdir(parents=True)
-    files = []
-    for src in sorted(PKG.rglob("*.py")):  # the package and its subpackages (core)
-        rel = src.relative_to(PKG).as_posix()
-        if "__pycache__" in rel:
-            continue
-        (py / "fancoil" / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, py / "fancoil" / rel)
-        files.append(f"fancoil/{rel}")
-    for name in ("fancoil_web.py", "house_web.py"):
-        shutil.copy2(WEB / name, py / name)
-        files.append(name)
-    (py / "manifest.json").write_text(json.dumps({"files": files}, indent=1))
+    files = {k: v for k, v in _sources().items() if k != "house_web.py"}
+    for rel, text in files.items():
+        (py / rel).parent.mkdir(parents=True, exist_ok=True)
+        (py / rel).write_text(text)
+    (py / "manifest.json").write_text(json.dumps({"files": list(files)}, indent=1))
     (out / ".nojekyll").write_text("")
     print(f"site written to {out} ({len(files)} python files)")
 
 
+def build_house(out: Path, spec: Path | None = None) -> None:
+    if out.exists():
+        shutil.rmtree(out)
+    (out / "py").mkdir(parents=True)
+    html = (WEB / "house.html").read_text().replace('href="index.html"', f'href="{PUBLIC_URL}"')
+    (out / "index.html").write_text(html)
+    for name in ("style.css", "house.css", "house.js", "house_worker.js"):
+        shutil.copy2(WEB / name, out / name)
+    files = {k: v for k, v in _sources().items() if k != "fancoil_web.py"}
+    (out / "py" / "bundle.json").write_text(json.dumps({"files": files}))
+    if spec:
+        (out / "data").mkdir()
+        shutil.copy2(spec, out / "data" / "dum.json")
+    print(f"house page written to {out} ({len(files)} python files{', with ' + str(spec) if spec else ''})")
+
+
 if __name__ == "__main__":
-    build(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "_site")
+    args = sys.argv[1:]
+    if args and args[0] == "--house":
+        build_house(Path(args[1]), Path(args[2]) if len(args) > 2 else None)
+    else:
+        build(Path(args[0]) if args else ROOT / "_site")

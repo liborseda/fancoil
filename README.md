@@ -165,8 +165,11 @@ within about 0.1 K (`tests/test_building.py`). One isothermal slab per room
 `web/house.html` is a Czech page for it: scenario (outdoor and initial
 temperatures, when the heating starts, supply temperature and ramp, flows per
 circuit), the house parameters, floor plans coloured by air, floor, wall or
-ceiling temperature over time, charts per room, and the heat balance. It loads
-the house from `data/dum.json` next to the page, or from a file you pick.
+ceiling temperature over time, charts per room, and the heat balance. It is
+not on the public site, since a house description is private:
+`python web/build_site.py --house DIR house.json` writes it with the house
+into DIR, to host where only its owner can open it (without house.json the
+page asks for the file and keeps it in the browser).
 
 ## Validation
 
