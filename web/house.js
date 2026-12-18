@@ -702,7 +702,7 @@ async function loadSpec(text, origin) {
   for (const b of $("qtySeg").querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.q === S.q));
   $("houseName").textContent = `${S.info.name} · ${S.info.zones.length} místností, ${S.info.circuits.length} okruhů podlahovky. Výpočet běží v prohlížeči (Python, balík fancoil).`;
   $("notes").replaceChildren(...S.info.notes.map((n) => Object.assign(document.createElement("li"), { textContent: n })));
-  $("specInfo").textContent = origin === "file" ? "Načtený ze souboru (zůstane uložený v tomto prohlížeči)." : "";
+  $("specInfo").textContent = origin === "file" ? "Dům je načtený ze souboru a uložený jen v tomto prohlížeči." : "";
   buildScenario(saved?.scen);
   buildParams();
   buildPlans();
@@ -711,6 +711,19 @@ async function loadSpec(text, origin) {
   $("overlay").hidden = true;
   $("runBtn").disabled = false;
   await run();
+}
+async function pickSpec(e) {
+  const f = e.target.files[0];
+  if (!f) return;
+  const text = await f.text();
+  try { JSON.parse(text); } catch { setStatus("error", "Soubor není platný JSON."); return; }
+  try { localStorage.setItem(`${LS}.spec`, text); } catch { /* too big or private mode */ }
+  try {
+    await loadSpec(text, "file");
+  } catch (err) {
+    console.error(err);
+    setStatus("error", `Soubor nejde načíst: ${String(err.message || err).split("\n").slice(-1)[0]}`);
+  }
 }
 async function boot() {
   readTheme();
@@ -732,32 +745,33 @@ async function boot() {
     try { localStorage.removeItem(LS); } catch { /* ignore */ }
     location.reload();
   });
-  $("specFile").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
-    const text = await f.text();
-    try { JSON.parse(text); } catch { setStatus("error", "Soubor není platný JSON."); return; }
-    try { localStorage.setItem(`${LS}.spec`, text); } catch { /* too big or private mode */ }
-    await loadSpec(text, "file");
-  });
+  $("specFile").addEventListener("change", pickSpec);
   try {
     await call("boot");
     $("loadText").textContent = "Načítám popis domu…";
-    let text = null;
+    let text = null, origin = "site";
     try { text = localStorage.getItem(`${LS}.spec`); } catch { /* ignore */ }
-    if (!text) {
+    if (text) origin = "file";
+    else {
       const r = await fetch("data/dum.json");
       if (r.ok) text = await r.text();
     }
     if (!text) {
       const box = document.querySelector("#overlay .overlay-box");
       box.classList.add("error");
-      box.innerHTML = "<strong>Popis domu tu není.</strong><span>Načti soubor <code>dum.json</code> vlevo dole v „Jiný popis domu“. Vyrobí ho <code>python3 tools/thermal_export.py</code> v repozitáři domu.</span>";
+      box.innerHTML = "<strong>Popis domu tu není.</strong><span>Načti soubor <code>dum.json</code>. Vyrobí ho <code>python3 tools/thermal_export.py</code> v repozitáři domu; prohlížeč si ho pak pamatuje.</span>"
+        + '<label class="file-btn">Vybrat soubor…<input type="file" accept=".json,application/json"></label>';
+      box.querySelector("input").addEventListener("change", pickSpec);
       $("runBtn").disabled = true;
       setStatus("error", "Chybí popis domu");
       return;
     }
-    await loadSpec(text, "site");
+    try {
+      await loadSpec(text, origin);
+    } catch (err) {
+      if (origin === "file") { try { localStorage.removeItem(`${LS}.spec`); } catch { /* ignore */ } }
+      throw err;
+    }
     document.body.dataset.ready = "true";
   } catch (err) {
     console.error(err);

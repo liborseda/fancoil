@@ -37,6 +37,8 @@ details.pgroup[open] summary { margin-bottom: 6px; }
 .overlay-page { position: absolute; inset: 0; z-index: 5; display: flex; align-items: flex-start; justify-content: center; padding-top: 120px; background: color-mix(in srgb, var(--page) 70%, transparent); border-radius: 12px; }
 .overlay-page[hidden] { display: none; }
 .overlay-box.error { max-width: 520px; }
+.file-btn { display: inline-block; margin-top: 6px; padding: 6px 14px; border-radius: 8px; background: var(--accent); color: #ffffff; font-weight: 500; cursor: pointer; }
+.file-btn input { display: none; }
 
 @media (max-width: 700px) { .tile.hero { grid-column: 1 / -1; } .tile:not(.hero) .tile-value { font-size: 22px; } }
 .tile .tile-value { font-variant-numeric: tabular-nums; }
