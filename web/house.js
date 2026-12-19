@@ -91,8 +91,13 @@ const EXTRA_PARAMS = {
   state_factor: { value: 1, label: "Jemnost vrstev", group: "Výpočet", options: [[0.5, "hrubá (rychlejší)"], [1, "standardní"], [2, "jemná (pomalejší)"]],
     source: "počet uzlů ve vrstvách; standardní se od jemné liší o setiny stupně", certainty: "" },
 };
-const IN_SCENARIO = new Set(["flow_lpm", "heater_zone"]);
-const SCEN_IDS = ["T_out", "T_out_amp", "T_init", "init", "t_on", "days", "T_supply", "ramp", "T_max"];
+const IN_SCENARIO = new Set(["flow_lpm", "rad_flow_lpm", "heater_zone"]);
+const SCEN_IDS = ["T_out", "T_out_amp", "T_init", "init", "t_on", "days", "T_supply", "ramp", "T_max", "rad_mode", "T_rad"];
+const hasRads = () => (S.info.radiators || []).length > 0;
+function syncRadFields() {
+  $("radFields").hidden = !hasRads();
+  $("radTRow").hidden = $("s_rad_mode").value !== "own";
+}
 const LOSS_NAMES = {
   ext_wall: "Obvodové zdi", party_wall: "Společná zeď se sousedem", roof: "Střecha", window: "Okna", door: "Vchodové dveře",
   ventilation: "Větrání a infiltrace", floor_ground: "Podlaha do zeminy", floor_cellar: "Podlaha do sklepa",
@@ -197,6 +202,8 @@ function buildScenario(saved) {
     el.removeAttribute("aria-invalid");
   }
   $("p_flow_lpm").value = S.params.flow_lpm;
+  $("p_rad_flow_lpm").value = S.params.rad_flow_lpm ?? 0.5;
+  syncRadFields();
 }
 
 function buildParams() {
@@ -269,8 +276,8 @@ function readScenario() {
   for (const b of S.info.boundaries) if (b.id !== "outdoor") T[b.id] = parseFloat($(`b_${b.id}`).value);
   const gains = {};
   for (const g of S.info.gains) gains[g.id] = 1000 * (parseFloat($(`g_${g.id}`).value) || 0);
-  const s = { T, gains, init: $("s_init").value };
-  for (const k of ["T_out_amp", "T_init", "t_on", "days", "T_supply", "ramp", "T_max"]) s[k] = v(k);
+  const s = { T, gains, init: $("s_init").value, rad_mode: $("s_rad_mode").value };
+  for (const k of ["T_out_amp", "T_init", "t_on", "days", "T_supply", "ramp", "T_max", "T_rad"]) s[k] = v(k);
   s.T_out = T.outdoor;
   s.days = Math.min(28, Math.max(0.25, s.days || 1));
   if (!(s.T_max >= s.T_supply)) s.T_max = s.T_supply;
@@ -313,7 +320,7 @@ function schedule() {
 async function run() {
   clearTimeout(S.timer);
   if (S.busy) { S.again = true; return; }
-  const bad = document.querySelector("main input[aria-invalid]");
+  const bad = [...document.querySelectorAll("main input[aria-invalid]")].find((el) => !el.closest("[hidden]"));
   if (bad) { setStatus("error", `Neplatná hodnota: ${fieldName(bad)}`); return; }
   S.busy = true;
   $("runBtn").disabled = true;
@@ -677,6 +684,7 @@ function renderCharts() {
   const sQ = [
     { label: "Výkon podlahovky", short: "Podlahovka", values: kW(r.Q_floor), color: theme["series-1"] },
     { label: "Tepelná ztráta domu", short: "Ztráta", values: kW(r.Q_loss), color: theme["series-2"] },
+    hasRads() && { label: "Výkon radiátorů", short: "Radiátory", values: kW(r.Q_rad), color: theme["series-4"] },
     gainsW > 0 && { label: "Kamna a přímotop", short: "Kamna…", values: r.t_h.map(() => gainsW / 1000), color: theme["series-3"] },
   ].filter(Boolean);
   legend($("legendQ"), sQ);
@@ -698,12 +706,15 @@ function renderTiles() {
   $("tileT_label").textContent = "Vzduch, průměr domu";
   $("tileT").textContent = `${fmt(s / a, 1)} °C`;
   $("tileT_sub").textContent = `${fmt(lo[0], 1)} °C v ${lo[1]} až ${fmt(hi[0], 1)} °C v ${hi[1]}`;
-  const q = r.Q_floor[i];
-  $("tileQ").textContent = `${fmt(q / 1000, 1)} kW`;
+  const rads = hasRads();
+  const qOf = (k) => r.Q_floor[k] + (rads ? r.Q_rad[k] : 0);
+  $("tileQ_label").textContent = rads ? "Výkon podlahovky a radiátorů" : "Výkon podlahovky";
+  $("tileQ").textContent = `${fmt(qOf(i) / 1000, 1)} kW`;
   const rets = Object.values(r.circuits).map((c) => c.T_return[i]).filter((v) => v !== null);
-  $("tileQ_sub").textContent = r.heating[i] ? `voda ${fmt(r.T_supply[i], 0)} °C, zpátečky ${fmt(Math.min(...rets), 1)}–${fmt(Math.max(...rets), 1)} °C` : "topení ještě neběží";
+  const radW = rads && r.heating[i] ? `, radiátory ${fmt(r.Q_rad[i], 0)} W` : "";
+  $("tileQ_sub").textContent = r.heating[i] ? `voda ${fmt(r.T_supply[i], 0)} °C, zpátečky ${fmt(Math.min(...rets), 1)}–${fmt(Math.max(...rets), 1)} °C${radW}` : "topení ještě neběží";
   let e = 0;
-  for (let k = 1; k <= i; k++) e += 0.5 * (r.Q_floor[k] + r.Q_floor[k - 1]) * (r.t_h[k] - r.t_h[k - 1]);
+  for (let k = 1; k <= i; k++) e += 0.5 * (qOf(k) + qOf(k - 1)) * (r.t_h[k] - r.t_h[k - 1]);
   $("tileE").textContent = `${fmt(e / 1000, 0)} kWh`;
   const gW = Object.values(S.scenUsed?.gains || {}).reduce((x, y) => x + y, 0);
   $("tileE_sub").textContent = gW > 0 ? `+ ${fmt((gW * r.t_h[i]) / 1000, 0)} kWh z kamen a přímotopu` : `za ${fmtTime(r.t_h[i])}`;
@@ -759,6 +770,26 @@ function renderCircuits() {
       }
     });
   }
+}
+function renderRadiators() {
+  $("radCard").hidden = !hasRads();
+  const r = S.result, i = S.idx;
+  if (!hasRads() || !r) return;
+  $("radWhen").textContent = `v čase ${fmtTime(r.t_h[i])}`;
+  const own = S.scenUsed?.rad_mode === "own";
+  const Tin = r.heating[i] ? (own ? S.scenUsed.T_rad : r.T_supply[i]) : null;
+  const h = "<thead><tr><th>Místnost</th><th>Radiátor</th><th>Katalog 75/65/20</th><th>Voda</th><th>Výkon</th><th>Zpátečka</th></tr></thead>";
+  let rows = "", tot = 0;
+  for (const rd of S.info.radiators) {
+    const z = S.info.zones.find((zz) => zz.id === rd.zone);
+    const q = r.radiators[rd.id]?.Q?.[i], tr = r.radiators[rd.id]?.T_return?.[i];
+    tot += q || 0;
+    rows += `<tr data-zone="${esc(rd.zone)}"><td>${esc(z ? z.label : rd.zone)}</td><td>${esc(rd.label)}</td><td>${fmt(rd.Q_n, 0)} W</td>
+      <td>${Tin === null ? "–" : `${fmt(Tin, 0)} °C`}</td><td>${fmt(q, 0)} W</td><td>${tr === null || tr === undefined ? "–" : `${fmt(tr, 1)} °C`}</td></tr>`;
+  }
+  rows += `<tr><td><b>Celkem</b></td><td></td><td></td><td></td><td><b>${fmt(tot, 0)} W</b></td><td></td></tr>`;
+  $("radTable").innerHTML = `${h}<tbody>${rows}</tbody>`;
+  for (const tr of $("radTable").querySelectorAll("tr[data-zone]")) tr.addEventListener("click", () => selectZone(tr.dataset.zone));
 }
 function drawBars(el, items, unit = "W") {
   items = items.filter(([, v]) => Math.abs(v) >= 0.5).sort((a, b) => b[1] - a[1]);
@@ -836,13 +867,13 @@ function tempWallLabel() {
 const tempWallShort = () => (tempWallLabel().length > 16 ? "Zeď k temper." : tempWallLabel());
 function renderAll() {
   if (!S.result) return;
-  renderTiles(); renderPlans(); renderCharts(); renderRooms(); renderCircuits(); renderLosses(); renderDesign();
+  renderTiles(); renderPlans(); renderCharts(); renderRooms(); renderCircuits(); renderRadiators(); renderLosses(); renderDesign();
 }
 function setIdx(i) {
   if (!S.result) return;
   S.idx = Math.max(0, Math.min(i, S.result.t_h.length - 1));
   $("timeSlider").value = String(S.idx);
-  renderTiles(); renderPlans(); renderRooms(); renderCircuits(); renderLosses();
+  renderTiles(); renderPlans(); renderRooms(); renderCircuits(); renderRadiators(); renderLosses();
   chartT.draw(); chartQ.draw();
 }
 function selectZone(z) { S.zone = z; save(); renderPlans(); renderCharts(); renderRooms(); }
@@ -911,7 +942,13 @@ async function boot() {
   const retheme = () => { readTheme(); drawScale(); renderAll(); };
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", retheme);
   new MutationObserver(retheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  for (const k of SCEN_IDS) $(`s_${k}`).addEventListener(k === "init" ? "change" : "input", changed);
+  for (const k of SCEN_IDS) $(`s_${k}`).addEventListener($(`s_${k}`).tagName === "SELECT" ? "change" : "input", changed);
+  $("s_rad_mode").addEventListener("change", syncRadFields);
+  $("p_rad_flow_lpm").addEventListener("input", (e) => {
+    if (e.target.hasAttribute("aria-invalid")) return;
+    S.params.rad_flow_lpm = parseFloat(e.target.value);
+    paramsChanged();
+  });
   $("p_flow_lpm").addEventListener("input", (e) => {
     if (e.target.hasAttribute("aria-invalid")) return;
     S.params.flow_lpm = parseFloat(e.target.value);

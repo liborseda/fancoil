@@ -43,6 +43,15 @@
       <div class="frow"><label for="s_ramp">Náběh (natápění) +<span class="sub">0 = stálá teplota</span></label><span class="num"><input type="number" id="s_ramp" step="1" min="0" value="0"><span class="unit">K/den</span></span></div>
       <div class="frow"><label for="s_T_max">až do</label><span class="num"><input type="number" id="s_T_max" step="1" value="45"><span class="unit">°C</span></span></div>
       <div class="frow"><label for="p_flow_lpm">Průtok na okruh<span class="sub">jednotlivě v tabulce okruhů</span></label><span class="num"><input type="number" id="p_flow_lpm" step="0.1" min="0.1" value="1.5"><span class="unit">l/min</span></span></div>
+      <div id="radFields" hidden>
+        <div class="frow wide"><label for="s_rad_mode">Voda do radiátorů</label>
+          <select id="s_rad_mode">
+            <option value="same" selected>stejná jako do podlahovky</option>
+            <option value="own">vlastní teplota (směšovací ventil)</option>
+          </select></div>
+        <div class="frow" id="radTRow"><label for="s_T_rad">Teplota vody do radiátorů<span class="sub">stálá, po celou dobu topení</span></label><span class="num"><input type="number" id="s_T_rad" step="1" min="20" max="90" value="55"><span class="unit">°C</span></span></div>
+        <div class="frow"><label for="p_rad_flow_lpm">Průtok radiátorem</label><span class="num"><input type="number" id="p_rad_flow_lpm" step="0.1" min="0.05" max="5" value="0.5"><span class="unit">l/min</span></span></div>
+      </div>
       <hr>
       <div id="gainFields"></div>
       <div class="run-row">
@@ -70,7 +79,7 @@
 
     <div class="tiles" id="tiles">
       <div class="tile hero"><div class="tile-label" id="tileT_label">Vzduch v obytných místnostech</div><div class="tile-value" id="tileT">–</div><div class="tile-sub" id="tileT_sub">&nbsp;</div></div>
-      <div class="tile"><div class="tile-label">Výkon podlahovky</div><div class="tile-value" id="tileQ">–</div><div class="tile-sub" id="tileQ_sub">&nbsp;</div></div>
+      <div class="tile"><div class="tile-label" id="tileQ_label">Výkon podlahovky</div><div class="tile-value" id="tileQ">–</div><div class="tile-sub" id="tileQ_sub">&nbsp;</div></div>
       <div class="tile"><div class="tile-label">Dodané teplo od začátku</div><div class="tile-value" id="tileE">–</div><div class="tile-sub" id="tileE_sub">&nbsp;</div></div>
       <div class="tile"><div class="tile-label" id="tileL_label">Tepelná ztráta</div><div class="tile-value" id="tileL">–</div><div class="tile-sub" id="tileL_sub">&nbsp;</div></div>
     </div>
@@ -120,6 +129,12 @@
       <p class="hint">Délka v podlaze = plocha / rozteč. Přívody k rozdělovači jsou odhad (model/thermal.yaml) a do tepla se nepočítají. Průtok jednotlivých okruhů jde přepsat přímo v tabulce.</p>
     </figure>
 
+    <figure class="card table-card" id="radCard" hidden>
+      <div class="chart-head"><h3>Radiátory</h3><span class="hint inline" id="radWhen"></span></div>
+      <div class="table-scroll"><table id="radTable"></table></div>
+      <p class="hint">Výkon podle ČSN EN 442 z katalogu (75/65/20 °C) a exponentu n. Model křivku linearizuje u teploty vody, kterou radiátory dostávají, a pokoje 20 °C; část tepla jde konvekcí do vzduchu, zbytek sáláním na stěny. Hmotu radiátoru a vody v něm zanedbává. Průtok radiátorem je odhad.</p>
+    </figure>
+
     <figure class="card table-card" id="designCard">
       <div class="chart-head"><h3>Tepelná ztráta domu</h3><span class="hint inline">návrhová, ustálený stav, ČSN EN 12831 zjednodušeně</span></div>
       <div class="design-top">
@@ -150,6 +165,7 @@
             <li>Stěny, střecha, podlahy a stropy jsou vrstvy (omítka, cihla, anhydrit, izolace…) rozdělené na několik uzlů s tepelnou kapacitou. Zvlášť jsou zdi ven, zdi k temperovaným prostorům (soused, sklep a zemina mají stálou teplotu) a vnitřní zdi mezi místnostmi, které akumulují teplo z obou stran.</li>
             <li>Součinitele přestupu tepla jsou stálé (ČSN EN ISO 6946; vytápěná podlaha podle ČSN EN 1264).</li>
             <li>Okruh podlahovky vede místnostmi za sebou; v každé předá voda teplo jako výměník s účinností ε = 1 − e<sup>−UA/ṁc</sup>. Doba oběhu vody (minuty) se zanedbává, deska se ohřívá hodiny.</li>
+            <li>Trubkové radiátory jsou výměník do vzduchu a na stěny místnosti, křivka ČSN EN 442 linearizovaná u teploty jejich vody. Voda do nich je buď stejná jako do podlahovky, nebo vlastní (rozdělovač se směšovacím ventilem).</li>
             <li>Otevřené dveře přenáší vzduch (linearizovaně), zavřené jen vedou teplo; schodiště spojuje patra. Dveře se dají otevřít a zavřít klepnutím v půdorysu, platí to pro celou simulaci.</li>
           </ul>
         </div>

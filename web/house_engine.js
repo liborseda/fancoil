@@ -12,6 +12,7 @@
 
 const RHO_C_AIR = 1.2 * 1006.0; // [J/(m3 K)]
 const H_RAD = 5.13; // [W/(m2 K)]
+const DT_LM_NOMINAL = (75.0 - 65.0) / Math.log((75.0 - 20.0) / (65.0 - 20.0)); // 49.83 K, EN 442
 const H_WALL = 2.5, H_UP = 5.0, H_DOWN = 0.7;
 const H_FLOOR_EN1264 = 8.92 * 7.0 ** 0.1 - H_RAD;
 const R_SI = 1.0 / (H_WALL + H_RAD);
@@ -64,7 +65,7 @@ const DEFAULT_PARAMS = {
   screed: "anhydrite screed", screed_k: null, screed_thickness: 0.06, pipe_cover: 0.0425,
   flow_lpm: 1.5, flows: {}, air_change: 0.3, air_factor: 1.0, h_floor: H_FLOOR_EN1264,
   doors_open: true, dT_door: 1.0, door_U: 2.0, doors: {}, dU_tb: 0.0,
-  state_factor: 1.0, strips: 1,
+  state_factor: 1.0, strips: 1, rad_flow_lpm: 0.5, rad_T_lin: 35.0,
   cp_water: 4180.0, rho_water: 994.0, mu_water: 7.2e-4, k_water: 0.623,
 };
 
@@ -418,8 +419,9 @@ class Building {
     this.materials = { ...MATERIALS };
     for (const [name, m] of Object.entries(spec.materials || {})) this.materials[name] = mat(name, num(m.k), num(m.rho), num(m.c));
     this.gains = (spec.gains || []).map((g) => g.id);
-    this.inputs = [...this.boundaries, "supply", ...this.gains];
+    this.inputs = [...this.boundaries, "supply", "supply_rad", ...this.gains];
     this.circuits = this._circuitInfo();
+    this.radiators = this._radiatorInfo();
     this._models = new Map();
     this._disc = new Map();
   }
@@ -647,6 +649,27 @@ class Building {
     return out;
   }
 
+  // radiators with UA from the EN 442 curve linearised at rad_T_lin, the room at 20 degC
+  _radiatorInfo() {
+    const p = this.p;
+    const W = num(p.rad_flow_lpm) / 60.0 * p.rho_water / 1000.0 * p.cp_water;
+    const dT = Math.max(num(p.rad_T_lin) - 20.0, 1.0);
+    const effOf = (ua) => (W > 0 ? 1.0 - Math.exp(-ua / W) : 0.0);
+    return (this.spec.radiators || []).map((r) => {
+      const Qn = num(r.Q_n), n = num(r.n);
+      const k = Qn / DT_LM_NOMINAL ** n;
+      let ua = k * dT ** n / dT; // start from dT_ln = dT
+      for (let it = 0; it < 50; it++) {
+        const q = W * effOf(ua) * dT;
+        const uaNew = k * (q > 0 ? q / ua : dT) ** (n - 1.0);
+        if (Math.abs(uaNew - ua) < 1e-9 * ua) break;
+        ua = uaNew;
+      }
+      const eps = effOf(ua);
+      return { id: r.id, zone: r.zone, label: r.label ?? r.id, Q_n: Qn, n, convective: num(r.convective ?? 0.65), W, UA: ua, eps, Q_lin: W * eps * dT };
+    });
+  }
+
   // ------------------------------------------------------------ assembly
   _model(heating) {
     const p = this.p, spec = this.spec;
@@ -777,6 +800,19 @@ class Building {
       });
       circRows.set(c.id, [qRow, heating && W > 0 ? tIn : null]);
     }
+    // radiators: Q = g (T_in - c T_air - (1 - c) T_star), shared c : 1 - c between air and star
+    const radRows = new Map();
+    for (const r of this.radiators) {
+      const g = r.W * r.eps, c = r.convective;
+      if (!(heating && g > 0) || !(r.zone in this._air)) { radRows.set(r.id, null); continue; }
+      const a = this._air[r.zone], st = this._star[r.zone];
+      for (const [node, f] of [[a, c], [st, 1.0 - c]]) {
+        net.termU(node, "supply_rad", f * g);
+        net.termX(node, a, -f * g * c);
+        net.termX(node, st, -f * g * (1.0 - c));
+      }
+      radRows.set(r.id, [g, c, r.eps, a, st]);
+    }
     for (const g of spec.gains || []) {
       const zid = this.v(g.zone);
       if (zid in this._air) {
@@ -826,6 +862,20 @@ class Building {
       else add(`${cid}.T_return`, new Map(), new Map());
     }
     add("Q_floor", totalQ, totalU);
+    const rq = new Map(), ru = new Map();
+    for (const [rid, row] of radRows) {
+      if (row === null) { add(`${rid}.Q`, new Map(), new Map()); add(`${rid}.T_return`, new Map(), new Map()); continue; }
+      const [g, c, e, a, st] = row;
+      const wq = new Map([[a, -g * c]]);
+      addTo(wq, st, -g * (1.0 - c));
+      add(`${rid}.Q`, wq, new Map([["supply_rad", g]]));
+      const tr = new Map([[a, e * c]]);
+      addTo(tr, st, e * (1.0 - c));
+      add(`${rid}.T_return`, tr, new Map([["supply_rad", 1.0 - e]]));
+      for (const [k, v] of wq) addTo(rq, k, v);
+      addTo(ru, "supply_rad", g);
+    }
+    add("Q_rad", rq, ru);
     for (const tag of [...net.tags.keys()].sort()) { // heat lost to the boundaries, by kind
       const wq = new Map(), uq = new Map();
       for (const [node, inp, G] of net.tags.get(tag)) { addTo(wq, node, G); addTo(uq, inp, -G); }
@@ -852,15 +902,18 @@ class Building {
   // ------------------------------------------------------------ results
   get nStates() { return this.on.n; }
 
-  u(T, supply = 0.0, gains = null) {
+  // the radiators get the floor supply unless supplyRad is given
+  u(T, supply = 0.0, gains = null, supplyRad = null) {
     const u = new Float64Array(this.inputs.length);
     this.boundaries.forEach((b, i) => {
       if (b in T) u[i] = num(T[b]);
       else if ("default" in this.specBoundaries[b]) u[i] = num(this.specBoundaries[b].default);
       else throw new Error(`no temperature for boundary ${b}`);
     });
-    u[this.boundaries.length] = supply;
-    this.gains.forEach((g, j) => { u[this.boundaries.length + 1 + j] = num((gains || {})[g] ?? 0.0); });
+    const nb = this.boundaries.length;
+    u[nb] = supply;
+    u[nb + 1] = supplyRad === null ? supply : supplyRad;
+    this.gains.forEach((g, j) => { u[nb + 2 + j] = num((gains || {})[g] ?? 0.0); });
     return u;
   }
 
@@ -925,7 +978,7 @@ class Building {
 
   // Run a scenario; the outputs are kept only at the steps listed in `keep` (all when null).
   simulate(days, dt, T, T_init, { t_on_h = 0.0, t_off_h = null, supply = [35.0, 0.0, 35.0], gains = null,
-    T_out_amp = 0.0, init = "steady", out_boundary = "outdoor", keep = null } = {}) {
+    T_out_amp = 0.0, init = "steady", out_boundary = "outdoor", keep = null, rad_supply = null } = {}) {
     const steps = Math.round(days * 86400.0 / dt);
     T = { ...T };
     const u0 = this.u(T, 0.0, {});
@@ -941,7 +994,7 @@ class Building {
       const Td = { ...T };
       Td[out_boundary] = T_base - T_out_amp * Math.cos(2 * Math.PI * (tt / 86400.0 - 5.0 / 24.0));
       const ts = on ? Math.min(Tmax, Ts0 + rate * Math.max(0.0, tt - t_on_h * 3600.0) / 86400.0) : 0.0;
-      return [on, this.u(Td, ts, gains)];
+      return [on, this.u(Td, ts, gains, rad_supply === null ? null : on ? rad_supply : 0.0)];
     };
     const n = x.length, xn = new Float64Array(n);
     for (let k = 0; k <= steps; k++) {
@@ -998,6 +1051,7 @@ export function load(specJson) {
     wall_boundaries: [...wb].sort(),
     notes: SPEC.notes || [],
     manifolds: SPEC.manifolds || {},
+    radiators: (SPEC.radiators || []).map((r) => pickKeys(r, ["id", "zone", "label", "Q_n", "n"])),
   });
 }
 
@@ -1031,8 +1085,11 @@ export function design(paramsJson, designJson) {
 }
 
 export function run(paramsJson, scenarioJson) {
-  const b = building(paramsJson);
   const s = JSON.parse(scenarioJson);
+  const radSupply = s.rad_mode === "own" ? num(s.T_rad) : null;
+  // the radiators' EN 442 curve is linearised at the temperature they mostly see
+  const T_lin = radSupply !== null ? radSupply : num(num(s.ramp ?? 0.0) > 0 ? s.T_max ?? s.T_supply : s.T_supply);
+  const b = building(JSON.stringify({ ...JSON.parse(paramsJson), rad_T_lin: T_lin }));
   const T = Object.fromEntries(SPEC.boundaries.map((bd) => [bd.id, num(s.T[bd.id] ?? bd.default ?? 0.0)]));
   const gains = Object.fromEntries(b.gains.map((g) => [g, num((s.gains || {})[g] ?? 0.0)]));
   const steps = Math.round(num(s.days) * 86400.0 / DT);
@@ -1045,7 +1102,7 @@ export function run(paramsJson, scenarioJson) {
     t_on_h: num(s.t_on),
     t_off_h: s.t_off === null || s.t_off === undefined || s.t_off === "" ? null : num(s.t_off),
     supply: [num(s.T_supply), num(s.ramp ?? 0.0), num(s.T_max ?? s.T_supply)],
-    gains, T_out_amp: num(s.T_out_amp ?? 0.0), init: s.init ?? "steady", keep: idx,
+    gains, T_out_amp: num(s.T_out_amp ?? 0.0), init: s.init ?? "steady", keep: idx, rad_supply: radSupply,
   });
   const names = r.names;
   const col = new Map(names.map((k, i) => [k, i]));
@@ -1057,6 +1114,8 @@ export function run(paramsJson, scenarioJson) {
   }
   const circ = {};
   for (const c of b.circuits) circ[c.id] = { Q: series(`${c.id}.Q`, 0), T_return: series(`${c.id}.T_return`) };
+  const rads = {};
+  for (const rd of b.radiators) rads[rd.id] = { Q: series(`${rd.id}.Q`, 0), T_return: series(`${rd.id}.T_return`) };
   const lossCols = names.map((k, i) => [k, i]).filter(([k]) => k.startsWith("loss."));
   const losses = Object.fromEntries(lossCols.map(([k]) => [k.slice(5), series(k, 0)]));
   const iS = b.boundaries.length;
@@ -1077,11 +1136,14 @@ export function run(paramsJson, scenarioJson) {
     zones,
     circuits: circ,
     Q_floor: series("Q_floor", 0),
+    radiators: rads,
+    Q_rad: series("Q_rad", 0),
     Q_loss: r_(r.Y.map((y) => lossCols.reduce((acc, [, i]) => acc + y[i], 0.0)), 0),
     losses,
     steady: {
       zones: ss,
       Q_floor: Math.round(yss[col.get("Q_floor")]),
+      Q_rad: Math.round(yss[col.get("Q_rad")]),
       Q_loss: Math.round(lossCols.reduce((acc, [, i]) => acc + yss[i], 0.0)),
     },
     states: b.nStates,

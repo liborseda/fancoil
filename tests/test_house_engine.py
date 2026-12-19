@@ -76,10 +76,12 @@ SCEN = {"days": 2, "T": {"outdoor": -5.0, "ground": 8.0, "neighbour": 10.0}, "T_
 @pytest.mark.parametrize("params, scen", [
     ({}, SCEN),
     ({"strips": 3, "doors": {"d1": False}, "dU_tb": 0.1, "state_factor": 0.5, "flows": {"c1": 2.0},
-      "screed_k": 1.2, "air_change": 0.5}, {**SCEN, "init": "uniform", "t_on": 0, "t_off": None, "days": 1}),
+      "screed_k": 1.2, "air_change": 0.5, "rad_flow_lpm": 0.8},
+     {**SCEN, "init": "uniform", "t_on": 0, "t_off": None, "days": 1, "rad_mode": "own", "T_rad": 55.0}),
 ])
 def test_js_engine_matches_python(params, scen, tmp_path):
-    spec = two_rooms(openings=[{"id": "d1", "a": "a", "b": "b", "width": 0.8, "height": 1.97, "label": "a–b"}])
+    spec = two_rooms(openings=[{"id": "d1", "a": "a", "b": "b", "width": 0.8, "height": 1.97, "label": "a–b"}],
+                     radiators=[{"id": "r1", "zone": "b", "label": "towel", "Q_n": 626.0, "n": 1.2589, "convective": 0.6}])
     p = json.dumps(params)
     design = json.dumps({"T_e": -15.0, "T_int": {"a": 20.0, "b": 24.0}, "T": {"neighbour": 8.0}})
     calls = [["load", json.dumps(spec)], ["circuits", p], ["design", p, design], ["run", p, json.dumps(scen)]]
@@ -87,4 +89,4 @@ def test_js_engine_matches_python(params, scen, tmp_path):
     js = _js(calls, tmp_path)
     for name, a, b in zip(("load", "circuits", "design", "run"), py, js):
         _close(a, b, name)
-    assert py[3]["states"] > 20 and any(v for v in py[3]["Q_floor"] if v)  # the run did something
+    assert py[3]["states"] > 20 and any(v for v in py[3]["Q_floor"] if v) and any(v for v in py[3]["Q_rad"] if v)

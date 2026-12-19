@@ -6,6 +6,7 @@
 @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
 .stage { position: relative; }
 
+.frow[hidden], .card[hidden] { display: none; }
 .frow { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
 .frow label { font-weight: 500; }
 .frow label .sub { display: block; font-size: 12px; font-weight: 400; color: var(--text-secondary); }
@@ -74,7 +75,7 @@ details.pgroup[open] summary { margin-bottom: 6px; }
 .hint.inline { margin: 0; }
 #roomsTable td:first-child, #roomsTable th:first-child, #circTable td:first-child, #circTable th:first-child,
 #circTable td:nth-child(2), #circTable th:nth-child(2) { text-align: left; }
-#roomsTable tr { cursor: pointer; }
+#roomsTable tr, #radTable tr[data-zone] { cursor: pointer; }
 #roomsTable tr.sel td { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 #roomsTable tr:hover td { background: var(--grid); }
 #roomsTable th.grp, #circTable th.grp { text-align: center; border-bottom: none; padding-bottom: 0; }

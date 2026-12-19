@@ -41,8 +41,18 @@ Simplifications
    inputs held over a step: x[k+1] = Phi x[k] + Gam u[k], with Phi and Gam
    from one matrix exponential. A step is then one matrix-vector product.
 
+9. A radiator (spec "radiators": zone, EN 442 output Q_n at 75/65/20 degC and
+   exponent n, convective share) is a massless exchanger to its room:
+       Q = W eps (T_in - T_ref),  T_ref = c T_air + (1 - c) T_star,
+   with c the convective share, which also splits Q between the air and the
+   radiant star. eps = 1 - exp(-UA/W) with UA = Q_n/dT_N^n dT_ln^(n-1) (dT_N = 49.83 K), the
+   EN 442 curve linearised at the supply temperature rad_T_lin and a room at
+   20 degC, so the output there is the catalogue output. The water and metal
+   of the radiator are neglected (minutes next to hours).
+
 Inputs u: the boundary temperatures named in the spec, the supply water
-temperature ("supply") and the heat gains named in the spec (W).
+temperature of the floor circuits ("supply") and of the radiators
+("supply_rad"), and the heat gains named in the spec (W).
 
 A boundary is "outdoor" (the default for the one with id "outdoor") or
 "tempered" (a neighbour, a cellar, the ground: anything held at its own
@@ -67,6 +77,7 @@ from .core.expm import expm
 from .floor import COVERINGS as FLOOR_COVERINGS
 from .floor import MATERIALS as FLOOR_MATERIALS
 from .floor import fictitious_resistance, pipe_nusselt
+from .radiator import DT_LM_NOMINAL
 
 RHO_C_AIR = 1.2 * 1006.0  # [J/(m3 K)]
 H_RAD = 5.13  # [W/(m2 K)]
@@ -114,6 +125,9 @@ DEFAULT_PARAMS = {
     "dU_tb": 0.0,  # thermal-bridge surcharge on the outdoor envelope [W/(m2 K)]
     "state_factor": 1.0,
     "strips": 1,  # 1: spiral (bifilar) layout, the floor of a room evenly warm; n > 1: meander, n strips in series
+    # radiators
+    "rad_flow_lpm": 0.5,  # per radiator [l/min]
+    "rad_T_lin": 35.0,  # supply temperature the EN 442 curve is linearised at [degC]
     # water
     "cp_water": 4180.0,
     "rho_water": 994.0,
@@ -285,8 +299,9 @@ class Building:
         for name, m in (spec.get("materials") or {}).items():  # {"name": {"k":, "rho":, "c":}}
             self.materials[name] = Material(name, float(m["k"]), float(m["rho"]), float(m["c"]))
         self.gains = [g["id"] for g in spec.get("gains", [])]
-        self.inputs = list(self.boundaries) + ["supply"] + list(self.gains)
+        self.inputs = list(self.boundaries) + ["supply", "supply_rad"] + list(self.gains)
         self.circuits = self._circuit_info()
+        self.radiators = self._radiator_info()
         self._models = {}
         self._disc = {}
 
@@ -537,6 +552,30 @@ class Building:
                                    length, feed, lpm, vol, vel, re, h_i, ua_tot, ua_tot / W if W > 0 else float("inf"), segs))
         return out
 
+    def _radiator_info(self) -> list:
+        """Radiators with UA from the EN 442 curve linearised at rad_T_lin, the room at 20 degC."""
+        p = self.p
+        W = float(p["rad_flow_lpm"]) / 60.0 * p["rho_water"] / 1000.0 * p["cp_water"]
+        dT = max(float(p["rad_T_lin"]) - 20.0, 1.0)
+        out = []
+        for r in self.spec.get("radiators", []):
+            Qn, n = float(r["Q_n"]), float(r["n"])
+            k = Qn / DT_LM_NOMINAL**n
+            ua, eps = k * dT**n / dT, 0.0  # start from dT_ln = dT
+            for _ in range(50):
+                eps = 1.0 - math.exp(-ua / W) if W > 0 else 0.0
+                q = W * eps * dT
+                dtl = q / ua if q > 0 else dT
+                ua_new = k * dtl ** (n - 1.0)
+                if abs(ua_new - ua) < 1e-9 * ua:
+                    break
+                ua = ua_new
+            eps = 1.0 - math.exp(-ua / W) if W > 0 else 0.0
+            out.append({"id": r["id"], "zone": r["zone"], "label": r.get("label", r["id"]), "Q_n": Qn, "n": n,
+                        "convective": float(r.get("convective", 0.65)), "W": W, "UA": ua, "eps": eps,
+                        "Q_lin": W * eps * dT})
+        return out
+
     # ------------------------------------------------------------ assembly
     def _model(self, heating: bool):
         p, spec = self.p, self.spec
@@ -670,6 +709,19 @@ class Building:
                     t_in = {k: (1 - e) * v for k, v in t_in.items()}
                     t_in[("x", node)] = t_in.get(("x", node), 0.0) + e
             circ_rows[c.id] = (q_row, t_in if (heating and W > 0) else None)
+        # radiators: Q = g (T_in - c T_air - (1 - c) T_star), shared c : 1 - c between air and star
+        rad_rows = {}
+        for r in self.radiators:
+            g, c = r["W"] * r["eps"], r["convective"]
+            if not (heating and g > 0) or r["zone"] not in self._air:
+                rad_rows[r["id"]] = None
+                continue
+            a, st = self._air[r["zone"]], self._star[r["zone"]]
+            for node, f in ((a, c), (st, 1.0 - c)):
+                net.term(node, inp="supply_rad", coeff=f * g)
+                net.term(node, j=a, coeff=-f * g * c)
+                net.term(node, j=st, coeff=-f * g * (1.0 - c))
+            rad_rows[r["id"]] = (g, c, r["eps"], a, st)
         # heat gains
         for g in spec.get("gains", []):
             zid = self.v(g["zone"])
@@ -730,6 +782,20 @@ class Building:
             else:
                 add(f"{cid}.T_return", {}, {})
         add("Q_floor", total_q, total_u)
+        rq, ru = {}, {}
+        for rid, row in rad_rows.items():
+            if row is None:
+                add(f"{rid}.Q", {}, {})
+                add(f"{rid}.T_return", {}, {})
+                continue
+            g, c, e, a, st = row
+            wq = {a: -g * c, st: -g * (1.0 - c)}
+            add(f"{rid}.Q", wq, {"supply_rad": g})
+            add(f"{rid}.T_return", {a: e * c, st: e * (1.0 - c)}, {"supply_rad": 1.0 - e})
+            for k_, v_ in wq.items():
+                rq[k_] = rq.get(k_, 0.0) + v_
+            ru["supply_rad"] = ru.get("supply_rad", 0.0) + g
+        add("Q_rad", rq, ru)
         for tag, items in sorted(net.tags.items()):  # heat lost to the boundaries, by kind
             wq, uq = {}, {}
             for node, inp, G in items:
@@ -753,9 +819,10 @@ class Building:
     def output_names(self) -> list:
         return self.on["names"]
 
-    def u(self, T: dict, supply: float = 0.0, gains: dict | None = None) -> np.ndarray:
-        """Input vector from boundary temperatures, supply temperature and gains.
-        A boundary missing from T takes the spec's "default" temperature."""
+    def u(self, T: dict, supply: float = 0.0, gains: dict | None = None, supply_rad: float | None = None) -> np.ndarray:
+        """Input vector from boundary temperatures, supply temperatures and gains.
+        A boundary missing from T takes the spec's "default" temperature; the
+        radiators get the floor supply unless supply_rad is given."""
         u = np.zeros(len(self.inputs))
         for i, b in enumerate(self.boundaries):
             if b in T:
@@ -764,9 +831,11 @@ class Building:
                 u[i] = float(self.spec_boundaries[b]["default"])
             else:
                 raise KeyError(f"no temperature for boundary {b!r}")
-        u[len(self.boundaries)] = supply
+        nb = len(self.boundaries)
+        u[nb] = supply
+        u[nb + 1] = supply if supply_rad is None else supply_rad
         for j, g in enumerate(self.gains):
-            u[len(self.boundaries) + 1 + j] = float((gains or {}).get(g, 0.0))
+            u[nb + 2 + j] = float((gains or {}).get(g, 0.0))
         return u
 
     def steady(self, u, heating: bool = True) -> np.ndarray:
@@ -803,8 +872,10 @@ class Building:
 
     def simulate(self, days: float, dt: float, T: dict, T_init: float, t_on_h: float = 0.0,
                  t_off_h: float | None = None, supply=(35.0, 0.0, 35.0), gains: dict | None = None,
-                 T_out_amp: float = 0.0, init: str = "steady", out_boundary: str = "outdoor") -> dict:
-        """Run a scenario. T: boundary temperatures; supply: (start, rise per day, max) [degC];
+                 T_out_amp: float = 0.0, init: str = "steady", out_boundary: str = "outdoor",
+                 rad_supply: float | None = None) -> dict:
+        """Run a scenario. T: boundary temperatures; supply: (start, rise per day, max) [degC]
+        for the floor circuits; the radiators get the same, or rad_supply when given;
         the heating runs from t_on_h to t_off_h hours; the outdoor temperature swings by
         +-T_out_amp a day (lowest at 5 am, the run starting at midnight)."""
         steps = int(round(days * 86400.0 / dt))
@@ -826,7 +897,7 @@ class Building:
             Td = dict(T)
             Td[out_boundary] = T_base - T_out_amp * math.cos(2 * math.pi * (tt / 86400.0 - 5.0 / 24.0))
             ts = min(T_max, T_s0 + rate * max(0.0, tt - t_on_h * 3600.0) / 86400.0) if on else 0.0
-            return on, self.u(Td, ts, gains)
+            return on, self.u(Td, ts, gains, (rad_supply if on else 0.0) if rad_supply is not None else None)
 
         ret = np.array([n.endswith(".T_return") for n in self.on["names"]])
         for k in range(steps + 1):

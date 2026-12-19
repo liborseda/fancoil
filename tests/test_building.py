@@ -5,6 +5,7 @@ import pytest
 
 from fancoil.building import H_FLOOR_EN1264, H_RAD, Building
 from fancoil.floor import FloorLoop, FloorSpec
+from fancoil.radiator import en442_output
 
 T_B = {"outdoor": 0.0, "ground": 8.0, "neighbour": 10.0}
 
@@ -210,3 +211,37 @@ def test_wall_surfaces_by_kind():
     y = dict(zip(b.output_names, b.outputs(x, u, False)))
     assert y["a.wall_out"] < y["b.wall_temp"] < 20.0  # outdoors 0 degC, neighbour 10 degC
     assert y["b.wall"] == y["b.wall_temp"]
+
+
+RAD = {"id": "r1", "zone": "b", "Q_n": 626.0, "n": 1.2589, "convective": 0.6}
+
+
+def test_radiator_follows_en442_at_its_linearisation_point():
+    """With the room held at 20 degC and the supply at rad_T_lin, the radiator gives what the
+    EN 442 curve gives for the same supply and return."""
+    T_lin = 50.0
+    b = Building(two_rooms(radiators=[RAD]), {"rad_T_lin": T_lin, "rad_flow_lpm": 0.6})
+    u = b.u(T_B, 35.0, supply_rad=T_lin)
+    x, _ = b.steady_air(u, 20.0, heating=True)
+    # the radiant star of b is not at 20: compare against the temperature the radiator sees
+    y = dict(zip(b.output_names, b.outputs(x, u, True)))
+    T_ref = 0.6 * y["b.air"] + 0.4 * y["b.rad"]
+    r = b.radiators[0]
+    q = r["W"] * r["eps"] * (T_lin - T_ref)
+    assert y["r1.Q"] == pytest.approx(q, rel=1e-9)
+    assert y["r1.Q"] == pytest.approx(r["W"] * (T_lin - y["r1.T_return"]), rel=1e-9)
+    assert r["Q_lin"] == pytest.approx(en442_output(626.0, 1.2589, T_lin, T_lin - r["Q_lin"] / r["W"], 20.0, method="lmtd"),
+                                       rel=1e-6)
+    assert 626.0 * 0.4 < r["Q_lin"] < 626.0 * 0.5  # about (26.4 K / 49.8 K)^1.26
+
+
+def test_radiator_energy_balance_and_own_supply():
+    b = Building(two_rooms(radiators=[RAD]))
+    for supply_rad in (None, 55.0):
+        u = b.u(T_B, 35.0, {"stove": 200.0}, supply_rad)
+        y = dict(zip(b.output_names, b.outputs(b.steady(u, True), u, True)))
+        loss = sum(v for k, v in y.items() if k.startswith("loss."))
+        assert loss == pytest.approx(y["Q_floor"] + y["Q_rad"] + 200.0, rel=1e-9)
+        assert y["Q_rad"] == pytest.approx(y["r1.Q"]) and y["r1.Q"] > 50
+    off = dict(zip(b.output_names, b.outputs(b.steady(u, False), u, False)))
+    assert off["Q_rad"] == 0.0

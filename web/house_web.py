@@ -47,6 +47,7 @@ def load(spec_json: str) -> str:
         "wall_boundaries": sorted({w["to"] for w in SPEC.get("walls", []) if "to" in w and w.get("position", "wall") == "wall"}),
         "notes": SPEC.get("notes", []),
         "manifolds": SPEC.get("manifolds", {}),
+        "radiators": [{k: r.get(k) for k in ("id", "zone", "label", "Q_n", "n")} for r in SPEC.get("radiators", [])],
     })
 
 
@@ -76,14 +77,18 @@ def design(params_json: str, design_json: str) -> str:
 
 
 def run(params_json: str, scenario_json: str) -> str:
-    b = _building(params_json)
     s = json.loads(scenario_json)
+    rad_supply = float(s["T_rad"]) if s.get("rad_mode") == "own" else None
+    # the radiators' EN 442 curve is linearised at the temperature they mostly see
+    T_lin = rad_supply if rad_supply is not None else float(s.get("T_max", s["T_supply"]) if float(s.get("ramp", 0.0)) > 0 else s["T_supply"])
+    b = _building(json.dumps({**json.loads(params_json), "rad_T_lin": T_lin}))
     T = {bd["id"]: float(s["T"].get(bd["id"], bd.get("default", 0.0))) for bd in SPEC["boundaries"]}
     gains = {g: float(s.get("gains", {}).get(g, 0.0)) for g in b.gains}
     r = b.simulate(float(s["days"]), DT, T, float(s["T_init"]), t_on_h=float(s["t_on"]),
                    t_off_h=None if s.get("t_off") in (None, "") else float(s["t_off"]),
                    supply=(float(s["T_supply"]), float(s.get("ramp", 0.0)), float(s.get("T_max", s["T_supply"]))),
-                   gains=gains, T_out_amp=float(s.get("T_out_amp", 0.0)), init=s.get("init", "steady"))
+                   gains=gains, T_out_amp=float(s.get("T_out_amp", 0.0)), init=s.get("init", "steady"),
+                   rad_supply=rad_supply)
     n = len(r["t_h"])
     stride = max(1, math.ceil(n / MAX_POINTS))
     idx = list(range(0, n, stride))
@@ -96,6 +101,8 @@ def run(params_json: str, scenario_json: str) -> str:
     for z in b.zones:
         zones[z] = {k: _r(Y[:, col[f"{z}.{k}"]]) for k in ZONE_OUT if f"{z}.{k}" in col}
     circ = {c.id: {"Q": _r(Y[:, col[f"{c.id}.Q"]], 0), "T_return": _r(Y[:, col[f"{c.id}.T_return"]])} for c in b.circuits}
+    rads = {r["id"]: {"Q": _r(Y[:, col[f"{r['id']}.Q"]], 0), "T_return": _r(Y[:, col[f"{r['id']}.T_return"]])}
+            for r in b.radiators}
     loss_cols = [i for k, i in col.items() if k.startswith("loss.")]
     losses = {k[5:]: _r(Y[:, i], 0) for k, i in col.items() if k.startswith("loss.")}
     U = r["U"][idx]
@@ -114,9 +121,12 @@ def run(params_json: str, scenario_json: str) -> str:
         "zones": zones,
         "circuits": circ,
         "Q_floor": _r(Y[:, col["Q_floor"]], 0),
+        "radiators": rads,
+        "Q_rad": _r(Y[:, col["Q_rad"]], 0),
         "Q_loss": _r(Y[:, loss_cols].sum(axis=1), 0),
         "losses": losses,
         "steady": {"zones": ss, "Q_floor": round(float(y_ss[col["Q_floor"]])),
+                   "Q_rad": round(float(y_ss[col["Q_rad"]])),
                    "Q_loss": round(float(sum(y_ss[i] for i in loss_cols)))},
         "states": b.n_states,
         "dt": DT * stride,
