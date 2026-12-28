@@ -2,6 +2,7 @@
 
     python web/build_site.py [output_dir]                       (default: _site)
     python web/build_site.py --house output_dir [house.json]
+    python web/build_site.py --single output.html house.json
 
 The first is the public fan-coil page: the page, the bridge module and the
 fancoil sources. The browser loads Pyodide from a CDN, then fetches
@@ -15,9 +16,13 @@ tests/test_house_engine.py checks against the Python), and optionally the house
 description as data/dum.json. It loads nothing from other sites, so it also
 runs where a page may only fetch its own files. It is not part of the public
 site: a house is private, so host it where only its owner can open it.
+
+The third is the same house page as one HTML file, which opens from a disk with
+no server and no network: a backup, or something to send to a friend.
 """
 
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -79,8 +84,41 @@ def build_house(out: Path, spec: Path | None = None) -> None:
     print(f"house page written to {out}{' with ' + str(spec) if spec else ''}")
 
 
+def build_single(out: Path, spec: Path) -> None:
+    """Everything inline. A page opened from a disk may not load modules or fetch files,
+    so the worker is started from a blob and the house is a string in the script."""
+
+    def swap(text: str, old: str, new: str) -> str:
+        if text.count(old) != 1:
+            sys.exit(f"build_single: expected exactly once in the sources: {old}")
+        return text.replace(old, new)
+
+    def js(text: str) -> str:  # a JavaScript string that is safe inside <script>
+        return json.dumps(text, ensure_ascii=False).replace("<", "\\u003c")
+
+    read = lambda name: (WEB / name).read_text()
+    engine = re.sub(r"^export (?=function )", "", read("house_engine.js"), flags=re.M)
+    engine = swap(engine, "export { Building };", "")
+    worker = engine + swap(read("house_worker.js"), 'import * as engine from "./house_engine.js";',
+                           "const engine = { load, circuits, design, run };")
+    page = swap(read("house.js"), 'new Worker(new URL("house_worker.js", import.meta.url), { type: "module" })',
+                f'new Worker(URL.createObjectURL(new Blob([{js(worker)}], {{ type: "text/javascript" }})))')
+    page = swap(page, 'await fetch("data/dum.json")', f"new Response({js(json.dumps(json.loads(spec.read_text()), ensure_ascii=False))})")
+    if "</script" in page.lower():
+        sys.exit("build_single: house.js must not contain a closing script tag")
+    html = swap(read("house.html").replace('href="index.html"', f'href="{PUBLIC_URL}"'),
+                '<script type="module" src="house.js"></script>', f'<script type="module">\n{page}</script>')
+    for name in ("style.css", "house.css"):
+        html = swap(html, f'<link rel="stylesheet" href="{name}">', f"<style>\n{read(name)}</style>")
+    out.write_text(html)
+    print(f"house page written to {out} as one file ({out.stat().st_size // 1024} kB)")
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args and args[0] == "--single":
+        build_single(Path(args[1]), Path(args[2]))
+        sys.exit()
     if args and args[0] == "--house":
         build_house(Path(args[1]), Path(args[2]) if len(args) > 2 else None)
     else:

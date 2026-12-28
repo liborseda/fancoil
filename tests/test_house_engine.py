@@ -4,6 +4,7 @@ on the same house and must agree."""
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -90,3 +91,13 @@ def test_js_engine_matches_python(params, scen, tmp_path):
     for name, a, b in zip(("load", "circuits", "design", "run"), py, js):
         _close(a, b, name)
     assert py[3]["states"] > 20 and any(v for v in py[3]["Q_floor"] if v) and any(v for v in py[3]["Q_rad"] if v)
+
+
+def test_single_file_page_is_self_contained(tmp_path):
+    """The one-file page (build_site.py --single) must not refer to the files next to it."""
+    spec, out = tmp_path / "house.json", tmp_path / "house.html"
+    spec.write_text(json.dumps(two_rooms(name="</script><b>")))
+    subprocess.run([sys.executable, "web/build_site.py", "--single", out, spec], check=True, cwd=Path(__file__).parents[1])
+    html = out.read_text()
+    assert html.count("</script>") == 1
+    assert not re.search(r'house_(worker|engine)\.js"|data/dum\.json"\)|href="[a-z]+\.css"', html)

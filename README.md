@@ -174,6 +174,8 @@ loads nothing from other sites. It is not on the public site, since a house
 description is private: `python web/build_site.py --house DIR house.json`
 writes it with the house into DIR, to host where only its owner can open it
 (without house.json the page asks for the file and keeps it in the browser).
+`python web/build_site.py --single house.html house.json` writes the same page as
+one file that opens from a disk, offline.
 
 ## Validation
 
